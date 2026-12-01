@@ -182,9 +182,9 @@ class uiObject: ObservableObject {
     private var presentationGeneration = 0
 
     @discardableResult
-    func retainPriceUpdatePresentation(generation: Int) -> Bool {
+    func retainPriceUpdatePresentation(generation: Int, confinedStocks: [Stock]? = nil) -> Bool {
         do {
-            let stocks = try Stock.fetchGrouped(in: context).filter {
+            let stocks = try (confinedStocks ?? Stock.fetchGrouped(in: context)).filter {
                 retainedPresentations[$0.sId] == nil && !hasPendingResults(for: $0)
             }
             let marketStart = stocks.map(\.dateRequestStart).min() ?? .distantFuture
@@ -211,10 +211,10 @@ class uiObject: ObservableObject {
     }
 
     func publishPriceUpdatePresentation(generation: Int, interrupted: Bool,
-                                       failedStockIDs: Set<String>) {
+                                       failedStockIDs: Set<String>, confinedStocks: [Stock]? = nil) {
         guard generation == presentationGeneration, !interrupted,
               !context.hasChanges else { return }
-        for stock in sim.getStocks() where !failedStockIDs.contains(stock.sId)
+        for stock in (confinedStocks ?? sim.getStocks()) where !failedStockIDs.contains(stock.sId)
             && !hasPendingResults(for: stock) {
             stock.retainedPresentation = nil
             retainedPresentations.removeValue(forKey: stock.sId)
@@ -279,7 +279,8 @@ class uiObject: ObservableObject {
     private var pendingMigrationPriceUpdate: (
         stocks: [Stock],
         ensureFollowUpIfBusy: Bool,
-        deferWhileSearching: Bool
+        deferWhileSearching: Bool,
+        confinesStockScope: Bool
     )?
     private var migrationWarningSession = MigrationWarningSession()
 
@@ -828,13 +829,16 @@ class uiObject: ObservableObject {
     }
 
     @MainActor
-    func requestTWSEBatchContinuation(_ progress: TWSEBatchProgress, stocks: [Stock]) async -> Int? {
+    func requestTWSEBatchContinuation(_ progress: TWSEBatchProgress, stocks: [Stock],
+                                      preservesBatchQueue: Bool = false) async -> Int? {
         guard !Task.isCancelled else { return nil }
         twseBatchStockIDs = Set(stocks.map(\.sId))
         // A foreground/migration request for this same in-flight scope must
         // not silently restart downloading after the user chooses Cancel.
-        pendingPriceUpdateStocks = pendingPriceUpdateStocks?.filter { !twseBatchStockIDs.contains($0.sId) }
-        if pendingPriceUpdateStocks?.isEmpty == true { pendingPriceUpdateStocks = nil }
+        if !preservesBatchQueue {
+            pendingPriceUpdateStocks = pendingPriceUpdateStocks?.filter { !twseBatchStockIDs.contains($0.sId) }
+            if pendingPriceUpdateStocks?.isEmpty == true { pendingPriceUpdateStocks = nil }
+        }
         priceUpdateMessage = "本批下載完成，尚待補 \(progress.remainingMonths) 個月份"
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -858,6 +862,14 @@ class uiObject: ObservableObject {
     }
 
     private var pendingYahooTradingDayRecheck = false
+    private var isConfinedPriceUpdate = false
+    private var deferredYahooTimerStocks: [Stock]?
+
+    @MainActor
+    func startIndividualPriceUpdate(stock: Stock) {
+        guard !isTradeOperationLocked, !stock.group.isEmpty else { return }
+        startDailyPriceUpdate(stocks: [stock], confinesStockScope: true)
+    }
 
     @MainActor
     func startManualPriceUpdate(stocks: [Stock]) {
@@ -874,13 +886,18 @@ class uiObject: ObservableObject {
         bypassMigrationWarning: Bool = false,
         allowProvisionalCalendar: Bool = false,
         isYahooTimerRequest: Bool = false,
-        allowsPostCloseCatchUp: Bool = true
+        allowsPostCloseCatchUp: Bool = true,
+        confinesStockScope: Bool = false
     ) {
         guard !isReadOnlySnapshot else { return }
         guard !stocks.isEmpty else { return }
         // A timer never becomes a deferred foreground catch-up. The active
         // update or dismissal will re-enter the existing lifecycle normally.
         if isYahooTimerRequest {
+            if isConfinedPriceUpdate {
+                deferredYahooTimerStocks = stocks
+                return
+            }
             guard sim.tech.yahooSchedulingIsForeground,
                   priceCheckClock() < YahooBatchSchedule.automaticEnd(priceCheckClock()),
                   priceUpdateTask == nil, !isUpdatingPrices,
@@ -888,23 +905,29 @@ class uiObject: ObservableObject {
                   !isCatalogSearchActive, twseBatchContinuation == nil,
                   !isChangingSimulation, !isRunning, !sim.tech.isRequestActive else { return }
         }
+        if confinesStockScope {
+            guard stocks.count == 1, priceUpdateTask == nil, !isTradeOperationLocked,
+                  !isSimulationSettingsPresented, !isHistoryCleanupPresented,
+                  twseBatchContinuation == nil else { return }
+        }
         if twseBatchContinuation != nil {
-            let otherStocks = stocks.filter { !twseBatchStockIDs.contains($0.sId) }
+            let otherStocks = isConfinedPriceUpdate ? stocks : stocks.filter { !twseBatchStockIDs.contains($0.sId) }
             if !otherStocks.isEmpty {
                 queuePriceUpdate(otherStocks, allowsPostCloseCatchUp: allowsPostCloseCatchUp)
             }
             return
         }
 
-        // The lower-level update expands any request to the whole group while
-        // T/S migration or dirty data remains. Resolve that scope before the
-        // warning as well, so a single-stock entry cannot bypass user-action
-        // confirmation for another stock that will be replayed in the same run.
-        let updateStocks = sim.unifiedUpdateScope(for: stocks)
+        // Resolve the migration warning in the same scope as the actual update.
+        let updateStocks = confinesStockScope ? stocks : sim.unifiedUpdateScope(for: stocks)
         if BackgroundCloseRuntime.shared.enabled {
             // A background-only launch must not indirectly start calendar HTTP through the root view.
             guard UIApplication.shared.applicationState == .active else { return }
             if BackgroundCloseRuntime.shared.isRunning {
+                if confinesStockScope {
+                    priceUpdateMessage = "正在更新收盤資料，請稍後再更新本股。"
+                    return
+                }
                 queuePriceUpdate(updateStocks, allowsPostCloseCatchUp: allowsPostCloseCatchUp)
                 BackgroundCloseRuntime.shared.cancelForForeground()
                 return
@@ -929,7 +952,8 @@ class uiObject: ObservableObject {
                 pendingMigrationPriceUpdate = (
                     updateStocks,
                     ensureFollowUpIfBusy,
-                    deferWhileSearching
+                    deferWhileSearching,
+                    confinesStockScope
                 )
                 let message = "新版資料／模擬規則 \(Technical.dataRuleVersion) 必須完整重算。"
                     + "\(pendingActions.stocks) 檔股票共有 \(pendingActions.actions) 筆人工操作；"
@@ -991,18 +1015,24 @@ class uiObject: ObservableObject {
 
         // The legacy real-time timer calls Technical directly, so stop it
         // before the modern daily-price pipeline begins.
-        invalidateTimer()
-        cancelScheduledOfficialCloseUpdate()
+        if !confinesStockScope {
+            invalidateTimer()
+            cancelScheduledOfficialCloseUpdate()
+        }
 
         invalidateOrderedTradeCache()
+        isConfinedPriceUpdate = confinesStockScope
         isUpdatingPrices = true
         isMigratingSimulationData = false
         simulationStatusMessage = ""
         priceUpdateMessage = requiresHistoryRebuild ? "正在檢查及補齊歷史股價…" : "準備更新股價..."
 
-        priceCheckGeneration += 1
+        if !confinesStockScope {
+            priceCheckGeneration += 1
+            calendarConfirmation = .none
+        }
         let generation = priceCheckGeneration
-        calendarConfirmation = .none
+        let presentationStocks = confinesStockScope ? updateStocks : nil
         priceUpdateTask = Task { @MainActor [weak self] in
             guard let self else { return }
             if allowProvisionalCalendar,
@@ -1020,21 +1050,23 @@ class uiObject: ObservableObject {
                 }
                 return
             }
-            guard retainPriceUpdatePresentation(generation: generation) else {
+            guard retainPriceUpdatePresentation(generation: generation, confinedStocks: presentationStocks) else {
                 priceUpdateMessage = "讀取上次模擬結果失敗；請稍後再試。"
                 priceUpdateHasIncompleteWork = true
                 isUpdatingPrices = false
                 priceUpdateTask = nil
+                if confinesStockScope { finishConfinedPriceUpdate() }
                 return
             }
-            let recheckYahoo = pendingYahooTradingDayRecheck
-            pendingYahooTradingDayRecheck = false
+            let recheckYahoo = confinesStockScope || pendingYahooTradingDayRecheck
+            if !confinesStockScope { pendingYahooTradingDayRecheck = false }
             let summary = await sim.updateDailyPrices(
                 stocks: updateStocks,
                 clock: priceCheckClock,
                 recheckYahooTradingDay: recheckYahoo,
                 allowsPostCloseCatchUp: allowsPostCloseCatchUp && !isYahooTimerRequest,
                 forceTWSECheck: recheckYahoo,
+                confinesStockScope: confinesStockScope,
                 onProgress: { [weak self] message in
                     guard let self, generation == self.priceCheckGeneration else { return }
                     self.isMigratingSimulationData = false
@@ -1049,13 +1081,14 @@ class uiObject: ObservableObject {
                 },
                 onBatchCompletion: { [weak self] progress in
                     guard let self else { return nil }
-                    return await self.requestTWSEBatchContinuation(progress, stocks: updateStocks)
+                    return await self.requestTWSEBatchContinuation(progress, stocks: updateStocks,
+                        preservesBatchQueue: confinesStockScope)
                 }
             )
             guard generation == priceCheckGeneration else { return }
             publishPriceUpdatePresentation(generation: generation,
                 interrupted: Task.isCancelled || summary.twse.wasInterrupted,
-                failedStockIDs: summary.twse.pendingCalculationStockIDs)
+                failedStockIDs: summary.twse.pendingCalculationStockIDs, confinedStocks: presentationStocks)
             isMigratingSimulationData = false
             simulationStatusMessage = ""
 
@@ -1090,6 +1123,17 @@ class uiObject: ObservableObject {
             )
             simLog.addLog(summary.twse.timings.diagnosticText)
             priceUpdateMessage = summary.statusText
+            if confinesStockScope {
+                priceUpdateHasIncompleteWork = summary.hasIncompleteWork
+                if let stock = updateStocks.first {
+                    priceUpdateMessage = "\(stock.sId) \(stock.sName)：\(summary.statusText)"
+                }
+                isUpdatingPrices = false
+                priceUpdateTask = nil
+                presentPriceUpdateResult(summary.twse)
+                finishConfinedPriceUpdate()
+                return
+            }
             if let cleanupSummary = historyCleanupSummary {
                 priceUpdateMessage = cleanupSummary + " " + priceUpdateMessage
                 historyCleanupSummary = nil
@@ -1130,6 +1174,20 @@ class uiObject: ObservableObject {
                 pendingPriceUpdateStocks = nil
                 startDailyPriceUpdate(stocks: pendingStocks, allowsPostCloseCatchUp: catchUp)
             }
+        }
+    }
+
+    private func finishConfinedPriceUpdate() {
+        isConfinedPriceUpdate = false
+        declinedTWSEBatchStockIDs = []
+        let timerStocks = deferredYahooTimerStocks
+        deferredYahooTimerStocks = nil
+        if let pending = pendingPriceUpdateStocks {
+            let catchUp = pendingPriceUpdateAllowsPostCloseCatchUp
+            pendingPriceUpdateStocks = nil
+            startDailyPriceUpdate(stocks: pending, allowsPostCloseCatchUp: catchUp)
+        } else if let timerStocks {
+            startAutomaticYahooUpdate(stocks: timerStocks)
         }
     }
 
@@ -1262,7 +1320,8 @@ class uiObject: ObservableObject {
             stocks: pending.stocks,
             ensureFollowUpIfBusy: pending.ensureFollowUpIfBusy,
             deferWhileSearching: pending.deferWhileSearching,
-            bypassMigrationWarning: true
+            bypassMigrationWarning: true,
+            confinesStockScope: pending.confinesStockScope
         )
     }
 

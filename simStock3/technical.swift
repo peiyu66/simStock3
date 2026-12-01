@@ -995,6 +995,7 @@ class Technical {
         asOf now: Date = twDateTime.now(),
         rawPricesOnly: Bool = false,
         calculateMarketTechnical: Bool = true,
+        checksMarketHolidayFallback: Bool = true,
         permitsNextRequest: () -> Bool = { true },
         onProgress: ((String) -> Void)? = nil
     ) async -> YahooUpdateSummary {
@@ -1009,7 +1010,7 @@ class Technical {
                 return summary
             }
         }
-        if await isYahooPaused(asOf: now) {
+        if checksMarketHolidayFallback, await isYahooPaused(asOf: now) {
             summary.pausedForDay = true
             return summary
         }
@@ -1073,7 +1074,7 @@ class Technical {
             // Legacy callers may refresh only already-valid same-day states.
             for stock in stocks { refreshSameDayMarketSimulation(for: stock, asOf: now) }
         }
-        if updateMarket {
+        if updateMarket && checksMarketHolidayFallback {
             await finishYahooTradingDayCheck(&summary, expectedStocks: stocks.count, asOf: now)
         }
         if !rawPricesOnly, !stocks.isEmpty, !summary.pausedForDay { scheduleIntradayYahooUpdates(stocks, asOf: now) }

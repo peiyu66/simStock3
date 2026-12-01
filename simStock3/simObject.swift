@@ -362,15 +362,15 @@ class simObject {
         onBatchCompletion: ((TWSEBatchProgress) async -> Int?)? = nil,
         allowsLiveFallback: Bool = false,
         forceQuery: Bool = false,
+        confinesStockScope: Bool = false,
         onStockInputsSaved: ((TWSEMarketDayStatus) async -> Void)? = nil,
         onMarketInputsSaved: ((Bool) async -> Bool)? = nil,
         protectBackgroundHistory: (() -> Bool)? = nil
     ) async -> TWSEUpdateSummary {
         let requestedStocks = (sourceStocks ?? self.stocks).filter { !$0.group.isEmpty }
-        let allGroupedStocks = (try? Stock.fetchGrouped(in: context)) ?? requestedStocks
-        // A single-stock refresh includes pending grouped work. Each stock only
-        // releases derived results once its own historical dependencies are ready.
-        var targetStocks = unifiedUpdateScope(for: requestedStocks)
+        let allGroupedStocks = confinesStockScope ? requestedStocks
+            : ((try? Stock.fetchGrouped(in: context)) ?? requestedStocks)
+        var targetStocks = confinesStockScope ? requestedStocks : unifiedUpdateScope(for: requestedStocks)
         guard !targetStocks.isEmpty else { return TWSEUpdateSummary() }
 
         tech.countTWSE = targetStocks.count
@@ -402,7 +402,7 @@ class simObject {
         // Yahoo's day-only pause does not change the TWSE query segment.
         let querySegment = expectedCompletedTradingDay
         let previousTradingDay = await tech.latestCompletedTWSETradingDay(asOf: twDateTime.startOfDay(asOf))
-        if allowsLiveFallback, await tech.isYahooPaused(asOf: asOf) {
+        if allowsLiveFallback, !confinesStockScope, await tech.isYahooPaused(asOf: asOf) {
             expectedCompletedTradingDay = previousTradingDay
         }
         if allowsLiveFallback, calendarDecision.status == .tradingDay, let previousTradingDay {
@@ -414,7 +414,8 @@ class simObject {
         let reads = OfficialPriceReadSession(context: context)
         let lookupReloadsBefore = tech.marketLookupReloadCount
         onProgress?("正在檢查本機股價完整性…")
-        if marketStore.inputPlan(stocks: allGroupedStocks, through: expectedCompletedTradingDay, readSession: reads)?.hasWork == true {
+        if !confinesStockScope,
+           marketStore.inputPlan(stocks: allGroupedStocks, through: expectedCompletedTradingDay, readSession: reads)?.hasWork == true {
             targetStocks = allGroupedStocks
             tech.countTWSE = targetStocks.count
         }
@@ -524,10 +525,12 @@ class simObject {
                 || reads.ledger.hasCheckedStockSequence(stock, through: requiredDay, asOf: clock())
         }
 
+        var marketCutoff = querySegment
+
         func refreshCheckedMarketSequence() {
             tech.checkedMarketSequence = nil
             guard let floor = MarketDataStore.requiredStartMonth(for: allGroupedStocks),
-                  let through = expectedCompletedTradingDay, floor <= through,
+                  let through = confinesStockScope ? marketCutoff : expectedCompletedTradingDay, floor <= through,
                   reads.ledger.hasCheckedMarketSequence(floor: floor, through: through, asOf: clock()),
                   let plan = marketStore.inputPlan(stocks: allGroupedStocks, through: through, readSession: reads),
                   plan.months.isEmpty else { return }
@@ -693,13 +696,22 @@ class simObject {
                 // The common tail also calculates available data after source
                 // failure or declined continuation; Task cancellation keeps dirty work.
             }
+            // When today's stock input is provisional, an already usable
+            // prior market state is sufficient. Official stock input still
+            // requires the official market history through its own date.
+            if confinesStockScope, let stock = requestedStocks.first,
+               let previousTradingDay, let querySegment, querySegment > previousTradingDay,
+               let latest = try? Trade.last(in: context, for: stock),
+               !latest.hasUsableOfficialPrice || twDateTime.startOfDay(latest.dateTime) < querySegment {
+                marketCutoff = previousTradingDay
+            }
             marketSummary = await marketStore.update(
                 stocks: allGroupedStocks,
-                through: querySegment,
+                through: marketCutoff,
                 maximumHistoryMonths: maximumMonthsPerSource,
                 forwardStartMonth: nextMarketForwardMonth,
                 readSession: reads,
-                forceQuery: forceQuery,
+                forceQuery: forceQuery && !confinesStockScope,
                 checkedAt: clock(),
                 protectBackgroundHistory: protectBackgroundHistory,
                 onProgress: { message in
@@ -765,13 +777,16 @@ class simObject {
             // Missing early months do not erase a usable bounded prior window.
             // This is source/technical readiness, not a claim of complete history.
             liveMarketInputsReady = resolveAvailableLiveMarket()
-            let changed = await onMarketInputsSaved(liveMarketInputsReady || marketSummary.isReadyForSimulation)
+            let needsMarketQuote = !confinesStockScope || (!liveMarketInputsReady
+                && tech.marketReadinessObservation(on: asOf)?.hasSimulationValues != true)
+            let changed = needsMarketQuote
+                ? await onMarketInputsSaved(liveMarketInputsReady || marketSummary.isReadyForSimulation) : false
             if changed {
                 reads.refreshChanges()
                 tech.invalidateMarketPricePathLookup()
                 // A shared market revision affects every grouped stock, even
                 // when the user requested a single stock's price update.
-                targetStocks = allGroupedStocks
+                if !confinesStockScope { targetStocks = allGroupedStocks }
             }
         }
         summary.market = marketSummary
@@ -915,6 +930,7 @@ class simObject {
         recheckYahooTradingDay: Bool = false,
         allowsPostCloseCatchUp: Bool = false,
         forceTWSECheck: Bool = false,
+        confinesStockScope: Bool = false,
         onProgress: ((String) -> Void)? = nil,
         onRecalculationProgress: ((String) -> Void)? = nil,
         onBatchCompletion: ((TWSEBatchProgress) async -> Int?)? = nil,
@@ -926,17 +942,21 @@ class simObject {
         }
         dailyPriceUpdateActive = true
         defer { dailyPriceUpdateActive = false; PriceUpdateLease.release(context) }
-        tech.invalidateTimer()
-        // A scheduled/manual round refreshes the entire group, regardless of
-        // which visible stock initiated it. New-stock exceptions are filtered below.
-        let targetStocks = ((try? Stock.fetchGrouped(in: context)) ?? sourceStocks ?? self.stocks)
+        if !confinesStockScope { tech.invalidateTimer() }
+        // Scheduled and group-manual rounds retain the group scope. The
+        // individual action has its own scope and never owns the group timer.
+        let targetStocks = (confinesStockScope ? (sourceStocks ?? [])
+            : ((try? Stock.fetchGrouped(in: context)) ?? sourceStocks ?? self.stocks))
             .filter { !$0.group.isEmpty }
+        if confinesStockScope && targetStocks.count != 1 {
+            return DailyPriceUpdateSummary(twse: .init(), yahoo: .init())
+        }
         let started = ProcessInfo.processInfo.systemUptime
         let now = clock()
-        if recheckYahooTradingDay { await tech.recheckYahooTradingDay() }
+        if recheckYahooTradingDay && !confinesStockScope { await tech.recheckYahooTradingDay() }
         let updateDay = twDateTime.startOfDay(now)
         var yahooSummary = Technical.YahooUpdateSummary()
-        yahooSummary.pausedForDay = await tech.isYahooPaused(asOf: now)
+        if !confinesStockScope { yahooSummary.pausedForDay = await tech.isYahooPaused(asOf: now) }
         var yahooSeconds: TimeInterval = 0
         var dayStatus = TWSEMarketDayStatus.unknown
         var batchStartedAt: Date?
@@ -946,12 +966,31 @@ class simObject {
             onRecalculationProgress: onRecalculationProgress, onBatchCompletion: onBatchCompletion,
             allowsLiveFallback: true,
             forceQuery: forceTWSECheck,
+            confinesStockScope: confinesStockScope,
             onStockInputsSaved: { status in
                 dayStatus = status
                 let now = clock()
                 guard status == .tradingDay, twDateTime.startOfDay(now) == updateDay else { return }
                 if let live = self.tech.liveMarketContext {
                     self.tech.liveMarketContext = .init(asOf: now, previousTradingDay: live.previousTradingDay)
+                }
+                if confinesStockScope {
+                    guard let stock = targetStocks.first else { return }
+                    let latest = try? Trade.last(in: self.context, for: stock)
+                    let officialToday = latest?.dataSource == "TWSE"
+                        && latest.map { twDateTime.isSameDay($0.dateTime, now) } == true
+                    guard !officialToday, DailyPriceUpdatePolicy.shouldRequestYahoo(marketStatus: status,
+                        asOf: now, hasOfficialDataForToday: officialToday,
+                        lastSuccessfulCloseRefresh: latest?.dataSource == "yahoo" ? latest?.dateTime : nil)
+                    else { return }
+                    let start = ProcessInfo.processInfo.systemUptime
+                    onProgress?("\(stock.sId) \(stock.sName) Yahoo 查詢股價")
+                    yahooSummary.requestedStocks = 1
+                    let result = await self.tech.fetchYahooPrice(stock, asOf: now)
+                    if result.succeeded { yahooSummary.successfulStockIDs.insert(stock.sId) }
+                    if result.updated { yahooSummary.updatedStocks = 1 }
+                    yahooSeconds += ProcessInfo.processInfo.systemUptime - start
+                    return
                 }
                 wholeYahooBatch = (recheckYahooTradingDay || self.tech.yahooSchedulingIsForeground)
                     && self.tech.yahooBatchSchedule.isDue(at: now, manual: recheckYahooTradingDay,
@@ -981,7 +1020,7 @@ class simObject {
             },
             onMarketInputsSaved: { ready in
                 let now = clock()
-                guard wholeYahooBatch, dayStatus == .tradingDay, twDateTime.startOfDay(now) == updateDay,
+                guard (confinesStockScope || wholeYahooBatch), dayStatus == .tradingDay, twDateTime.startOfDay(now) == updateDay,
                       recheckYahooTradingDay || (self.tech.yahooSchedulingIsForeground && (allowsPostCloseCatchUp || now < YahooBatchSchedule.automaticEnd(now)))
                 else { return false }
                 if let live = self.tech.liveMarketContext {
@@ -994,7 +1033,8 @@ class simObject {
                     calendar: twDateTime.calendar) else { return false }
                 let start = ProcessInfo.processInfo.systemUptime
                 let market = await self.tech.updateYahooPrices(stocks: [], updateMarket: true,
-                    asOf: now, rawPricesOnly: true, calculateMarketTechnical: ready, onProgress: onProgress)
+                    asOf: now, rawPricesOnly: true, calculateMarketTechnical: ready,
+                    checksMarketHolidayFallback: !confinesStockScope, onProgress: onProgress)
                 yahooSummary.marketUpdated = market.marketUpdated
                 yahooSummary.marketFailed = market.marketFailed
                 yahooSummary.marketCalculationDeferred = market.marketCalculationDeferred
@@ -1014,7 +1054,7 @@ class simObject {
         }
         // Rearm once for the entire batch, including stocks deduplicated this
         // round. A market-only source stage must never own this timer.
-        if !Task.isCancelled, dayStatus == .tradingDay, !yahooSummary.pausedForDay,
+        if !confinesStockScope, !Task.isCancelled, dayStatus == .tradingDay, !yahooSummary.pausedForDay,
            twDateTime.startOfDay(clock()) == updateDay {
             tech.scheduleIntradayYahooUpdates(targetStocks, asOf: clock())
         }
@@ -1032,7 +1072,7 @@ class simObject {
                     calendar: twDateTime.calendar)
             }.count
             let market = try? MarketDay.fetchSameDay(as: finishedAt, in: context)
-            result.pendingClosingMarket = DailyPriceUpdatePolicy.shouldRequestYahoo(marketStatus: dayStatus, asOf: finishedAt,
+            result.pendingClosingMarket = !confinesStockScope && DailyPriceUpdatePolicy.shouldRequestYahoo(marketStatus: dayStatus, asOf: finishedAt,
                 hasOfficialDataForToday: market?.isOfficial == true, lastSuccessfulCloseRefresh: market?.quoteTime,
                 calendar: twDateTime.calendar)
         }

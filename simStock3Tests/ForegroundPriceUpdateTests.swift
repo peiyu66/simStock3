@@ -1561,6 +1561,129 @@ final class ForegroundPriceUpdateTests: XCTestCase {
         sim.tech.invalidateTimer()
     }
 
+    func testIndividualButtonAfterYahooBatchKeepsOtherStockAndNextRoundIntact() async throws {
+        let now = date("2026/10/05 10:00"), session = session()
+        let (calendar, file) = try calendar(now: now, session: session)
+        defer { try? FileManager.default.removeItem(at: file); session.invalidateAndCancel() }
+        let (container, sim, first) = try fixture(calendar: calendar, session: session)
+        defer { sim.tech.invalidateTimer() }
+        let context = container.mainContext
+        let second = Stock(sId: "SECOND", sName: "第二檔", group: "A", dateFirst: first.dateFirst, dateStart: first.dateStart)
+        context.insert(second)
+        second.twseHistoryCoverage = first.twseHistoryCoverage
+        second.technicalStateVersion = first.technicalStateVersion
+        second.simulationStateVersion = first.simulationStateVersion
+        for original in try Trade.fetch(in: context, for: first, ascending: true) {
+            let trade = Trade(stock: second, dateTime: original.dateTime)
+            trade.priceOpen = 100; trade.priceHigh = 101; trade.priceLow = 99; trade.priceClose = 100
+            trade.dataSource = "TWSE"
+            context.insert(trade)
+        }
+        try context.save()
+        UpdateURLProtocol.configure([
+            "/quote/TEST": (200, quote("2026/10/05 10:00")),
+            "/quote/SECOND": (200, quote("2026/10/05 10:00")),
+            "/quote/^TWII": (200, quote("2026/10/05 10:00", market: true))])
+        let initial = await sim.updateDailyPrices(stocks: [first, second], clock: { now })
+        XCTAssertEqual(initial.yahoo.requestedStocks, 2)
+        let batchTime = sim.tech.yahooBatchSchedule.completedAt
+        let hadTimer = sim.tech.hasScheduledPriceUpdate
+        let dirtyDate = date("2026/10/05 00:00")
+        second.simulationDirtyFrom = dirtyDate
+        try context.save()
+        let secondTrade = try XCTUnwrap(Trade.last(in: context, for: second))
+        let before = secondTrade.priceClose
+        UpdateURLProtocol.configure([
+            "/exchangeReport/STOCK_DAY": (200, #"{"stat":"OK","data":[["115/10/02","1000000","0","100","101","99","100","0","1"]]}"#),
+            "/quote/TEST": (200, quote("2026/10/05 10:01", close: 104))])
+        let ui = uiObject(modelContext: context, priceCheckSimulation: sim,
+                          priceCheckClock: { now.addingTimeInterval(60) })
+        NotificationCenter.default.removeObserver(ui)
+        ui.startIndividualPriceUpdate(stock: first)
+        XCTAssertTrue(ui.isUpdatingPrices)
+        try await waitUntil { !ui.isUpdatingPrices }
+        XCTAssertEqual(UpdateURLProtocol.requestedPaths, ["/exchangeReport/STOCK_DAY", "/quote/TEST"])
+        XCTAssertEqual(try Trade.last(in: context, for: first)?.priceClose, 104)
+        XCTAssertNil(first.technicalDirtyFrom)
+        XCTAssertNil(first.simulationDirtyFrom)
+        XCTAssertEqual(secondTrade.priceClose, before)
+        XCTAssertEqual(second.simulationDirtyFrom, dirtyDate)
+        XCTAssertEqual(sim.tech.yahooBatchSchedule.completedAt, batchTime)
+        XCTAssertEqual(sim.tech.hasScheduledPriceUpdate, hadTimer)
+        XCTAssertTrue(ui.priceUpdateMessage.hasPrefix("TEST 測試："))
+        XCTAssertFalse(ui.priceUpdateMessage.contains("第二檔"))
+
+        UpdateURLProtocol.configure([
+            "/quote/TEST": (200, quote("2026/10/05 10:02")),
+            "/quote/SECOND": (200, quote("2026/10/05 10:02")),
+            "/quote/^TWII": (200, quote("2026/10/05 10:02", market: true))])
+        let next = await sim.updateDailyPrices(stocks: [first, second], clock: { now.addingTimeInterval(120) })
+        XCTAssertEqual(next.yahoo.requestedStocks, 2)
+        XCTAssertTrue(UpdateURLProtocol.requestedPaths.contains("/quote/SECOND"))
+        XCTAssertNil(second.simulationDirtyFrom)
+    }
+
+    func testIndividualRefreshUsesPriorMarketWithoutFetchingAgain() async throws {
+        let now = date("2026/10/05 10:00"), session = session()
+        let (calendar, file) = try calendar(now: now, session: session)
+        defer { try? FileManager.default.removeItem(at: file); session.invalidateAndCancel() }
+        let (container, sim, stock) = try fixture(calendar: calendar, session: session)
+        UpdateURLProtocol.configure([
+            "/exchangeReport/STOCK_DAY": (200, #"{"stat":"OK","data":[["115/10/02","1000000","0","100","101","99","100","0","1"]]}"#),
+            "/quote/TEST": (200, quote("2026/10/05 10:00"))])
+        let result = await sim.updateDailyPrices(stocks: [stock], clock: { now }, forceTWSECheck: true,
+                                               confinesStockScope: true)
+        XCTAssertEqual(UpdateURLProtocol.requestedPaths, ["/exchangeReport/STOCK_DAY", "/quote/TEST"])
+        XCTAssertEqual(result.twse.previousMarketStockIDs, [stock.sId])
+        XCTAssertEqual(try Trade.last(in: container.mainContext, for: stock)?.simMarketSourceDate,
+                       date("2026/10/02 13:30"))
+        XCTAssertNil(stock.simulationDirtyFrom)
+    }
+
+    func testIndividualRefreshCompletesAvailableWorkWithMissingMarket() async throws {
+        let now = date("2026/10/05 10:00")
+        for marketAvailable in [true, false] {
+            let session = session()
+            let (calendar, file) = try calendar(now: now, session: session)
+            defer { try? FileManager.default.removeItem(at: file); session.invalidateAndCancel() }
+            let (container, sim, stock) = try fixture(calendar: calendar, session: session)
+            try lagMarket(container.mainContext)
+            // Keep a real opening day for October so the recovery only needs
+            // this month; a different-month payload is rejected by design.
+            let market = MarketDataStore(modelContext: container.mainContext)
+            _ = try market.applyOfficialRecords([
+                .init(date: date("2026/10/01 13:30"), open: 100, high: 101, low: 99, close: 100)
+            ])
+            try market.rebuildPricePath()
+            var responses: [String: (Int, String)] = [
+                "/exchangeReport/STOCK_DAY": (200, #"{"stat":"OK","data":[["115/10/02","1000000","0","100","101","99","100","0","1"]]}"#),
+                "/quote/TEST": (200, quote("2026/10/05 10:00", close: 104))]
+            if marketAvailable {
+                responses["/indicesReport/MI_5MINS_HIST"] = (200,
+                    segmentMarketResponse.replacingOccurrences(of: "115/10/01", with: "115/10/02"))
+            } else {
+                responses["/indicesReport/MI_5MINS_HIST"] = (503, "unavailable")
+                responses["/quote/^TWII"] = (503, "unavailable")
+            }
+            UpdateURLProtocol.configure(responses)
+            let result = await sim.updateDailyPrices(stocks: [stock], clock: { now },
+                recheckYahooTradingDay: true, forceTWSECheck: true, confinesStockScope: true)
+            XCTAssertEqual(result.twse.market.requestedMonths, 1)
+            XCTAssertEqual(try Trade.last(in: container.mainContext, for: stock)?.priceClose, 104)
+            XCTAssertNil(stock.technicalDirtyFrom)
+            if marketAvailable {
+                XCTAssertFalse(UpdateURLProtocol.requestedPaths.contains("/quote/^TWII"))
+                XCTAssertNil(stock.simulationDirtyFrom)
+                XCTAssertTrue(result.twse.provisionalStockIDs.contains(stock.sId))
+            } else {
+                XCTAssertTrue(result.yahoo.marketFailed)
+                XCTAssertNotNil(stock.simulationDirtyFrom)
+                XCTAssertTrue(result.hasIncompleteWork)
+            }
+            XCTAssertNil(sim.tech.yahooBatchSchedule.completedAt)
+        }
+    }
+
     func testSingleStockUpdateRecalculatesOtherStocksWhenSharedMarketArrives() async throws {
         let now = date("2026/10/05 10:00"), session = session()
         let (calendar, file) = try calendar(now: now, session: session)

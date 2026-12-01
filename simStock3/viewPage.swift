@@ -955,7 +955,7 @@ struct pageTools:View {
 
             //== 更新目前股票的股價 ==
             Button {
-                ui.startManualPriceUpdate(stocks: [stock])
+                ui.startIndividualPriceUpdate(stock: stock)
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
