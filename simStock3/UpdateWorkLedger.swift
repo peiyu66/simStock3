@@ -69,6 +69,79 @@ final class UpdateWorkLedger {
     private(set) var isReliable = false
     private(set) var listingEvidenceReads = 0
 
+    // Separate memory-only evidence for the saved rows strictly before today's
+    // quote. Do not reuse work/P10 receipts for this: today's price changes them.
+    private struct ScenarioHistory {
+        let day: Date
+        let lower: Date
+        let live: PersistentIdentifier
+        let prior: [PersistentIdentifier]
+    }
+    private var scenarioHistory: [PersistentIdentifier: ScenarioHistory] = [:]
+    private var scenarioHistoryDay: Date?
+    private(set) var scenarioTailReads = 0
+    private(set) var scenarioTailHits = 0
+    private(set) var scenarioWindowReuses = 0
+
+    /// Use IDs, not objects carried across saves or actors. The journal is
+    /// refreshed by the caller immediately before this synchronous batch.
+    func scenarioRows(for stock: Stock, quote: Trade, asOf: Date,
+                      loadedWindow: (() -> [Trade]?)? = nil) throws -> [Trade] {
+        guard let context else { return [] }
+        guard !context.hasChanges else {
+            return Array(try Trade.fetchCalculationWindow(in: context, for: stock).suffix(251))
+        }
+        let day = twDateTime.startOfDay(asOf)
+        if scenarioHistoryDay != day {
+            scenarioHistory.removeAll()
+            scenarioHistoryDay = day
+        }
+        let lower = twDateTime.startOfDay(stock.dateRequestStart)
+        let id = stock.persistentModelID
+        func valid(_ row: Trade) -> Bool {
+            !row.isDeleted && row.modelContext === context && row.stock === stock
+                && row.dateTime >= lower && row.priceClose.isFinite && row.priceClose > 0
+        }
+        let eligible = isReliable && record.token != nil && valid(quote)
+            && twDateTime.startOfDay(quote.dateTime) == day
+        if eligible, let cached = scenarioHistory[id], cached.day == day, cached.lower == lower,
+           cached.live == quote.persistentModelID {
+            let rows = cached.prior.compactMap { context.model(for: $0) as? Trade }
+            if rows.count == cached.prior.count, rows.allSatisfy({ valid($0) && $0.dateTime < day }) {
+                scenarioTailHits += 1
+                return rows + [quote]
+            }
+        }
+        scenarioHistory[id] = nil
+        let rows: [Trade]
+        if let complete = loadedWindow?() {
+            scenarioWindowReuses += 1
+            rows = Array(Array(complete.reversed().lazy.filter(valid).prefix(251)).reversed())
+        } else {
+            scenarioTailReads += 1
+            rows = try Trade.fetchSavedScenarioTail(in: context, for: stock)
+        }
+        if eligible, isReliable, record.token != nil,
+           rows.last?.persistentModelID == quote.persistentModelID,
+           rows.dropLast().allSatisfy({ $0.dateTime < day }) {
+            // Bound memory on very large watchlists; eviction affects speed only.
+            if scenarioHistory.count >= 256 { scenarioHistory.removeAll(keepingCapacity: true) }
+            scenarioHistory[id] = ScenarioHistory(day: day, lower: lower, live: quote.persistentModelID,
+                prior: rows.dropLast().map(\.persistentModelID))
+        }
+        return rows
+    }
+
+    private func noteScenarioUpdate(_ trade: Trade) {
+        let id = trade.stock.persistentModelID
+        guard let prior = scenarioHistory[id] else { return }
+        // Only the exact row previously known to be today's may change freely.
+        // An inserted/re-dated other row can change membership of the tail.
+        if prior.live != trade.persistentModelID || twDateTime.startOfDay(trade.dateTime) != prior.day {
+            scenarioHistory[id] = nil
+        }
+    }
+
     private func encoded<T: Encodable>(_ value: T) -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
@@ -137,8 +210,11 @@ final class UpdateWorkLedger {
                     // Pending edits cannot consume/acquire a receipt. Classify
                     // committed fields below; rollback must not erase a valid
                     // query merely because calculations were temporarily dirty.
-                    if let row = model as? Trade { invalidate(row.stock, source: true, query: false) }
-                    else if let stock = model as? Stock { invalidate(stock, source: true, query: false) }
+                    if let row = model as? Trade {
+                        // Unsaved relationship and deletion changes are not trustworthy.
+                        scenarioHistory.removeAll()
+                        invalidate(row.stock, source: true, query: false)
+                    } else if let stock = model as? Stock { invalidate(stock, source: true, query: false) }
                     else if model is MarketDay { invalidateMarket(source: false) }
                 }
             }
@@ -171,13 +247,18 @@ final class UpdateWorkLedger {
             switch change {
             case .insert(let value):
                 guard !deleted.contains(value.changedPersistentIdentifier) else { continue }
-                invalidateModel(context.model(for: value.changedPersistentIdentifier), source: true)
+                let model = context.model(for: value.changedPersistentIdentifier)
+                if let row = model as? Trade { noteScenarioUpdate(row) }
+                invalidateModel(model, source: true)
             case .update(let value):
                 guard !deleted.contains(value.changedPersistentIdentifier) else { continue }
                 if let update = value as? DefaultHistoryUpdate<Stock>,
                    let stock = context.model(for: value.changedPersistentIdentifier) as? Stock {
                     let fields = update.updatedAttributes
-                    if fields.contains(\Stock.trades) { relationshipOwners.insert(stock.sId) }
+                    if fields.contains(\Stock.trades) {
+                        relationshipOwners.insert(stock.sId)
+                        if !tradeOwners.contains(stock.sId) { scenarioHistory[stock.persistentModelID] = nil }
+                    }
                     let sourceFields: [PartialKeyPath<Stock>] = [\Stock.trades, \Stock.sId, \Stock.group,
                         \Stock.dateStart, \Stock.dateFirst, \Stock.twseHistoryCoverage, \Stock.twseListingDate]
                     let ignored: [PartialKeyPath<Stock>] = [\Stock.sName, \Stock.proport, \Stock.isListed,
@@ -196,6 +277,8 @@ final class UpdateWorkLedger {
                     let raw: [PartialKeyPath<Trade>] = [\Trade.stock, \Trade.dateTime, \Trade.dataSource,
                         \Trade.priceClose, \Trade.priceOpen, \Trade.priceHigh, \Trade.priceLow, \Trade.volumeClose]
                     let rawChanged = update.updatedAttributes.contains { raw.contains($0) }
+                    if update.updatedAttributes.contains(\Trade.stock) { scenarioHistory.removeAll() }
+                    else if rawChanged { noteScenarioUpdate(trade) }
                     invalidate(trade.stock, source: rawChanged, query: rawChanged
                         && (trade.dataSource == "TWSE" || update.updatedAttributes.contains(\Trade.dataSource)))
                 } else if let update = value as? DefaultHistoryUpdate<MarketDay>,
@@ -208,8 +291,10 @@ final class UpdateWorkLedger {
                 else { invalidateAll() }
             case .delete(let value):
                 if value is DefaultHistoryDelete<MarketDay> { invalidateMarket() }
-                else if value is DefaultHistoryDelete<Trade> { hasUnownedDeletion = true }
-                else if value is DefaultHistoryDelete<Stock> { hasUnownedDeletion = true }
+                else if value is DefaultHistoryDelete<Trade> || value is DefaultHistoryDelete<Stock> {
+                    hasUnownedDeletion = true
+                    scenarioHistory.removeAll()
+                }
                 else { invalidateAll() }
             @unknown default: invalidateAll()
             }
@@ -247,6 +332,7 @@ final class UpdateWorkLedger {
         for id in record.stocks.keys { record.stocks[id]?.workKey = nil }
     }
     private func invalidateAll() {
+        scenarioHistory.removeAll()
         allStocksInvalidated = true
         record.stocks.removeAll()
         record.stockQueries = nil

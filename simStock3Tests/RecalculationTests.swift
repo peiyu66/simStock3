@@ -1854,6 +1854,107 @@ final class RecalculationTests: XCTestCase {
         XCTAssertEqual(fixture.technical.p10ExecutionCount, 1)
     }
 
+    func testScenarioTailAcrossDifferentIntradayQuotesAndHistoricalCorrection() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Keep the isolated store until the runner exits: SwiftData may still
+        // have SQLite files open during XCTest teardown.
+        let f = try makeFixture(storeURL: dir.appendingPathComponent("scenario.store"))
+        let rows = try Trade.fetchCalculationWindow(in: f.context, for: f.stock)
+        let live = try XCTUnwrap(rows.last)
+        let start = f.stock.effectiveSimulationStart
+        let now = calendar.date(bySettingHour: 10, minute: 0, second: 0, of: live.dateTime)!
+        live.dateTime = now
+        live.dataSource = "yahoo"
+        try f.context.save()
+        let ledger = UpdateWorkLedger.shared(in: f.context)
+        ledger.refresh()
+        let first = try ledger.scenarioRows(for: f.stock, quote: live, asOf: now)
+        XCTAssertEqual(first.map(\.persistentModelID), Array(rows.suffix(251)).map(\.persistentModelID))
+        XCTAssertEqual(f.stock.effectiveSimulationStart, start)
+        XCTAssertEqual(ledger.scenarioTailReads, 1)
+        live.dateTime = now.addingTimeInterval(60)
+        live.priceClose += 0.5
+        try f.context.save()
+        ledger.refresh()
+        let second = try ledger.scenarioRows(for: f.stock, quote: live, asOf: live.dateTime)
+        XCTAssertEqual(second.map(\.persistentModelID), first.map(\.persistentModelID))
+        XCTAssertEqual(second.last?.priceClose, live.priceClose)
+        XCTAssertEqual(ledger.scenarioTailReads, 1)
+        XCTAssertEqual(ledger.scenarioTailHits, 1)
+
+        let old = try XCTUnwrap(first.dropLast().last)
+        let other = ModelContext(f.container)
+        other.autosaveEnabled = false
+        let edited = try XCTUnwrap(other.model(for: old.persistentModelID) as? Trade)
+        edited.priceClose = 0
+        try other.save()
+        // Force the event to be consumed by the context owning the cache.
+        ledger.refresh()
+        let afterCorrection = try ledger.scenarioRows(for: f.stock, quote: live, asOf: live.dateTime)
+        XCTAssertEqual(afterCorrection.count, 251)
+        XCTAssertFalse(afterCorrection.contains { $0.persistentModelID == edited.persistentModelID })
+        XCTAssertEqual(ledger.scenarioTailReads, 2)
+        XCTAssertEqual(ledger.scenarioTailHits, 1)
+
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: now)!
+        _ = try ledger.scenarioRows(for: f.stock, quote: live, asOf: tomorrow)
+        XCTAssertEqual(ledger.scenarioTailReads, 3)
+        XCTAssertEqual(ledger.scenarioTailHits, 1)
+    }
+
+    func testChangedIntradayQuoteRerunsP10WithSameSavedHistory() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Keep the isolated store until the runner exits: SwiftData may still
+        // have SQLite files open during XCTest teardown.
+        let f = try makeFixture(storeURL: dir.appendingPathComponent("realtime.store"))
+        let oracle = try makeFixture(storeURL: dir.appendingPathComponent("reference.store"))
+        let quote = try XCTUnwrap(Trade.last(in: f.context, for: f.stock))
+        let reference = try XCTUnwrap(Trade.last(in: oracle.context, for: oracle.stock))
+        let now = calendar.date(bySettingHour: 10, minute: 0, second: 0, of: quote.dateTime)!
+        quote.dateTime = now
+        quote.dataSource = "yahoo"
+        f.technical.liveMarketContext = .init(asOf: now, previousTradingDay: twDateTime.startOfDay(date(318)))
+        try f.technical.recalculate(stock: f.stock, plan: fullPlan())
+        reference.dateTime = now
+        reference.dataSource = "yahoo"
+        oracle.technical.liveMarketContext = f.technical.liveMarketContext
+        try oracle.technical.recalculate(stock: oracle.stock, plan: fullPlan())
+        let reads = OfficialPriceReadSession(context: f.context)
+        _ = try reads.stockTrades(f.stock)
+        f.technical.refreshLivePriceScenarios([f.stock], asOf: now, readSession: reads)
+        let ledger = UpdateWorkLedger.shared(in: f.context)
+        XCTAssertEqual(f.technical.p10ExecutionCount, 1)
+        XCTAssertEqual(ledger.scenarioWindowReuses, 1)
+        XCTAssertEqual(ledger.scenarioTailReads, 0)
+
+        quote.dateTime = now.addingTimeInterval(60)
+        quote.priceClose = (quote.priceHigh + quote.priceClose) / 2
+        let trace = try f.technical.recalculate(stock: f.stock, plan: .init(
+            technical: .from(quote.dateTime), simulation: .none))
+        XCTAssertEqual(trace.simulationDates, [quote.dateTime])
+        let actual = snapshot(quote)
+        f.technical.refreshLivePriceScenarios([f.stock], asOf: quote.dateTime)
+        XCTAssertEqual(f.technical.p10ExecutionCount, 2)
+        XCTAssertEqual(ledger.scenarioTailHits, 1)
+        XCTAssertEqual(ledger.scenarioTailReads, 0)
+        assertEqual(snapshot(quote), actual)
+
+        reference.dateTime = quote.dateTime
+        reference.priceClose = quote.priceClose
+        _ = try oracle.technical.recalculate(stock: oracle.stock, plan: .init(
+            technical: .from(reference.dateTime), simulation: .none))
+        oracle.technical.refreshLivePriceScenarios([oracle.stock], asOf: reference.dateTime)
+        XCTAssertEqual(UpdateWorkLedger.shared(in: oracle.context).scenarioTailReads, 1)
+        assertEqual(snapshot(quote), snapshot(reference))
+        XCTAssertEqual(f.stock.p10Date, oracle.stock.p10Date)
+        XCTAssertEqual(f.stock.p10Action, oracle.stock.p10Action)
+        XCTAssertEqual(f.stock.p10L, oracle.stock.p10L)
+        XCTAssertEqual(f.stock.p10H, oracle.stock.p10H)
+        XCTAssertEqual(f.stock.p10Rule, oracle.stock.p10Rule)
+    }
+
     func testP10WhatIfPricesRestoreTheSameActualStateAsOneRealPriceReplay() async throws {
         let p10Fixture = try makeFixture()
         let oracleFixture = try makeFixture()

@@ -70,6 +70,15 @@ final class OfficialPriceReadSession {
         return fetched
     }
 
+    /// Reuse an already loaded complete stock window, but never create one
+    /// just to feed a narrow consumer.
+    func cachedScenarioWindow(for stock: Stock) -> [Trade]? {
+        refreshAfterSaveIfNeeded()
+        guard !context.hasChanges, let cached = trades[stock.sId],
+              cached.requestStart == twDateTime.startOfDay(stock.dateRequestStart) else { return nil }
+        return cached.rows
+    }
+
     /// Call in the update/maintenance phase, after raw inputs have been saved.
     /// No startup view calls this method merely to render history status.
     func prepareSourceEvidence(for stocks: [Stock]) throws {

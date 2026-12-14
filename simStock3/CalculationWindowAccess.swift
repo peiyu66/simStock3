@@ -81,6 +81,31 @@ extension Trade {
         return trades
     }
 
+    /// P10 consumes only the latest window. Never install this tail as the
+    /// stock's complete calculation window (its first date controls eligibility).
+    /// The caller falls back to the complete read if there are unsaved edits.
+    static func fetchSavedScenarioTail(in context: ModelContext, for stock: Stock) throws -> [Trade] {
+        let stockID = stock.persistentModelID
+        let lower = twDateTime.startOfDay(stock.dateRequestStart)
+        let maximum = Double.greatestFiniteMagnitude
+        var descriptor = FetchDescriptor<Trade>(predicate: #Predicate {
+            $0.stock.persistentModelID == stockID && $0.dateTime >= lower
+                && $0.priceClose > 0 && $0.priceClose <= maximum
+        }, sortBy: [SortDescriptor(\.dateTime, order: .reverse)])
+        descriptor.includePendingChanges = false
+        // One lookahead row detects a timestamp tied across the cutoff.
+        // Old imported stores are not protected by a uniqueness constraint.
+        descriptor.fetchLimit = 252
+        let newest = try context.fetch(descriptor)
+        let included = newest.prefix(251)
+        let dates = included.map(\.dateTime)
+        if Set(dates).count != dates.count
+            || (newest.count == 252 && newest[250].dateTime == newest[251].dateTime) {
+            return Array(try fetchCalculationWindow(in: context, for: stock).suffix(251))
+        }
+        return Array(included.reversed())
+    }
+
     /// The first/last usable price in the current calculation range. Invalid
     /// prices are rejected by the predicate before applying the one-row limit.
     static func windowEndpoint(in context: ModelContext, for stock: Stock,

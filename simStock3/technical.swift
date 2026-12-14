@@ -1255,8 +1255,10 @@ class Technical {
         return previous
     }
 
-    func refreshLivePriceScenarios(_ stocks: [Stock], asOf: Date? = nil) {
-        runP10(stocks, asOf: asOf ?? liveMarketContext?.asOf ?? twDateTime.now())
+    func refreshLivePriceScenarios(_ stocks: [Stock], asOf: Date? = nil,
+                                   readSession: OfficialPriceReadSession? = nil) {
+        runP10(stocks, asOf: asOf ?? liveMarketContext?.asOf ?? twDateTime.now(),
+               readSession: readSession)
     }
 
     /// A market tick changes today's votes even if this stock's quote did not move.
@@ -1647,8 +1649,13 @@ class Technical {
 
     @discardableResult
     func recalculate(stock: Stock, plan requestedPlan: RecalculationPlan) throws -> RecalculationTrace {
-        var plan = requestedPlan
         let trades = try Trade.fetchCalculationWindow(in: context, for: stock)
+        return try recalculate(stock: stock, plan: requestedPlan, verifiedWindow: trades)
+    }
+
+    private func recalculate(stock: Stock, plan requestedPlan: RecalculationPlan,
+                             verifiedWindow trades: [Trade]) throws -> RecalculationTrace {
+        var plan = requestedPlan
         guard !trades.isEmpty else {
             lastRecalculationTrace = RecalculationTrace()
             return lastRecalculationTrace
@@ -2161,6 +2168,24 @@ class Technical {
             // Yield once after publishing progress so SwiftUI can render the
             // recalculation status before the main actor begins the full pass.
             await Task.yield()
+            // Re-enter through the read session after yielding: a saved source
+            // change can have invalidated the earlier window while UI rendered.
+            let pendingRows = context.insertedModelsArray + context.changedModelsArray + context.deletedModelsArray
+            let mayHaveUnsavedTrades = pendingRows.contains { ($0 as? Trade)?.stock === stock }
+            let current: [Trade]
+            if let readSession, !mayHaveUnsavedTrades {
+                let lower = twDateTime.startOfDay(stock.dateRequestStart)
+                current = try readSession.stockTrades(stock).filter {
+                    !$0.isDeleted && $0.dateTime >= lower && $0.priceClose.isFinite && $0.priceClose > 0
+                }
+            } else {
+                current = try Trade.fetchCalculationWindow(in: context, for: stock)
+            }
+            stock.installCalculationWindow(from: current)
+            let needs = RecalculationRequirements(stock: stock, trades: current)
+            guard needs.isPending else { return UserActionRecalculationSummary() }
+            let previousTechnicalVersion = stock.technicalStateVersion
+            let previousSimulationVersion = stock.simulationStateVersion
             let plan = RecalculationPlan(
                 technical: needs.completedHistoryReplay || needs.technicalHistoryRebuild || needs.technicalMigration || needs.technicalVersionMigration
                     || needs.volumeStatisticsMigration
@@ -2179,7 +2204,7 @@ class Technical {
             // S tail, or persist cleared results after cancellation at the yield.
             let trace: RecalculationTrace
             do {
-                trace = try recalculate(stock: stock, plan: plan)
+                trace = try recalculate(stock: stock, plan: plan, verifiedWindow: current)
             } catch {
                 if needs.historyRebuild {
                     // A failed save must not expose partially rebuilt results
@@ -2344,7 +2369,8 @@ class Technical {
 
     @MainActor
     private(set) var p10ExecutionCount = 0
-    private func runP10(_ stocks:[Stock], asOf: Date = twDateTime.now(), testingScenarioMath: Bool = false) {
+    private func runP10(_ stocks: [Stock], asOf: Date = twDateTime.now(),
+                        testingScenarioMath: Bool = false, readSession: OfficialPriceReadSession? = nil) {
         let ledger = UpdateWorkLedger.shared(in: context)
         ledger.refresh()
         let eligibleStocks = stocks.filter { stock in
@@ -2368,7 +2394,7 @@ class Technical {
         for stock in eligibleStocks {
             guard let quote = try? Trade.last(in: context, for: stock) else { continue }
             if !testingScenarioMath && ledger.hasP10(stock, quote: quote) { continue }
-            let p10 = p10(stock)
+            let p10 = p10(stock, quote: quote)
             if let action = p10.action {
                 stock.p10Action = p10.action
                 stock.p10Date = p10.date
@@ -2390,11 +2416,10 @@ class Technical {
             } catch { simLog.addLog("P10 保存失敗，未建立重用紀錄：\(error)") }
         }
     
-        func p10(_ stock:Stock) -> P10 {
-            
-            var p10:P10 = P10()
-            let window = (try? Trade.fetchCalculationWindow(in: context, for: stock)) ?? []
-            let trades = Array(window.suffix(251))
+        func p10(_ stock: Stock, quote: Trade) -> P10 {
+            var p10 = P10()
+            let trades = (try? ledger.scenarioRows(for: stock, quote: quote, asOf: asOf,
+                loadedWindow: { readSession?.cachedScenarioWindow(for: stock) })) ?? []
             if trades.count > 0 {
                 let trade = trades[trades.count - 1]
                 let prior = trades[max(0, trades.count - 2)].dateTime

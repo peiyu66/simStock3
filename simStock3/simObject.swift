@@ -873,7 +873,7 @@ class simObject {
         let readyIDs = Set(readyStocks.map(\.sId))
         summary.realtimeBlockedStockIDs.formUnion(targetStocks.filter { !readyIDs.contains($0.sId) }.map(\.sId))
         if tech.liveMarketContext != nil && !readyStocks.isEmpty {
-            tech.refreshLivePriceScenarios(readyStocks)
+            tech.refreshLivePriceScenarios(readyStocks, readSession: reads)
             for stock in readyStocks {
                 if let latest = try? Trade.last(in: context, for: stock), latest.simMarketIsProvisional {
                     summary.provisionalStockIDs.insert(stock.sId)
