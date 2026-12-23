@@ -8,11 +8,13 @@ nonisolated private final class UpdateURLProtocol: URLProtocol, @unchecked Senda
     nonisolated(unsafe) private static var responses: [String: (Int, Data)] = [:]
     nonisolated(unsafe) private static var paths: [String] = []
     nonisolated(unsafe) private static var delay: TimeInterval = 0
+    nonisolated(unsafe) private static var pathDelays: [String: TimeInterval] = [:]
 
-    static func configure(_ values: [String: (Int, String)], delay: TimeInterval = 0) {
+    static func configure(_ values: [String: (Int, String)], delay: TimeInterval = 0,
+                          delays: [String: TimeInterval] = [:]) {
         lock.lock(); defer { lock.unlock() }
         responses = values.mapValues { ($0.0, Data($0.1.utf8)) }
-        paths = []; self.delay = delay
+        paths = []; self.delay = delay; pathDelays = delays
     }
     static var requestedPaths: [String] {
         lock.lock(); defer { lock.unlock() }; return paths
@@ -25,7 +27,7 @@ nonisolated private final class UpdateURLProtocol: URLProtocol, @unchecked Senda
         Self.paths.append(path)
         let queryPath = path + "?" + (request.url!.query ?? "")
         let reply = Self.responses[queryPath] ?? Self.responses[path]
-        let delay = Self.delay
+        let delay = Self.pathDelays[path] ?? Self.delay
         Self.lock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [self] in
             guard let reply else {
@@ -1559,6 +1561,110 @@ final class ForegroundPriceUpdateTests: XCTestCase {
         sim.tech.liveMarketContext = nil
         XCTAssertEqual(expected, [latest.rollAmtProfit, latest.simAmtBalance, latest.simQtyInventory, latest.tKdJ])
         sim.tech.invalidateTimer()
+    }
+
+    func testOrdinaryIntradayPublishesFastStockBeforeSlowStockAndUsesNewMarket() async throws {
+        let now = date("2026/10/05 10:00"), session = session()
+        let (calendar, file) = try calendar(now: now, session: session)
+        defer { try? FileManager.default.removeItem(at: file); session.invalidateAndCancel() }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Persistent synthetic store allows the same SwiftData journal-backed
+        // historical-tail cache used in production to be exercised.
+        let (container, sim, slow) = try fixture(calendar: calendar, session: session,
+            storeURL: dir.appendingPathComponent("progressive.store"))
+        defer { sim.tech.invalidateTimer(); withExtendedLifetime(container) {} }
+        let context = container.mainContext
+        func copyStock(_ id: String) throws -> Stock {
+            let stock = Stock(sId: id, sName: id, group: "A", dateFirst: slow.dateFirst, dateStart: slow.dateStart)
+            context.insert(stock)
+            stock.twseHistoryCoverage = slow.twseHistoryCoverage
+            stock.technicalStateVersion = slow.technicalStateVersion
+            stock.simulationStateVersion = slow.simulationStateVersion
+            for original in try Trade.fetch(in: context, for: slow, ascending: true) {
+                let trade = Trade(stock: stock, dateTime: original.dateTime)
+                trade.priceOpen = 100; trade.priceHigh = 101; trade.priceLow = 99; trade.priceClose = 100
+                trade.dataSource = "TWSE"; context.insert(trade)
+            }
+            try context.save()
+            return stock
+        }
+        let fast = try copyStock("FAST")
+        let unchanged = try copyStock("SAME")
+        let stocks = [slow, fast, unchanged]
+        UpdateURLProtocol.configure([
+            "/quote/TEST": (200, quote("2026/10/05 10:00")),
+            "/quote/FAST": (200, quote("2026/10/05 10:00")),
+            "/quote/SAME": (200, quote("2026/10/05 10:00")),
+            "/quote/^TWII": (200, quote("2026/10/05 10:00", market: true))])
+        let initial = await sim.updateDailyPrices(stocks: stocks, clock: { now })
+        XCTAssertEqual(initial.yahoo.requestedStocks, 3)
+        XCTAssertTrue(initial.twse.pendingCalculationStockIDs.isEmpty)
+        let ledger = UpdateWorkLedger.shared(in: context)
+        let tailReads = ledger.scenarioTailReads
+        let tailHits = ledger.scenarioTailHits
+        let p10Count = sim.tech.p10ExecutionCount
+        let oldMarketTime = try XCTUnwrap(try Trade.last(in: context, for: unchanged)?.simMarketQuoteTime)
+        let next = now.addingTimeInterval(130)
+        UpdateURLProtocol.configure([
+            "/quote/TEST": (200, quote("2026/10/05 10:02", close: 104)),
+            "/quote/FAST": (200, quote("2026/10/05 10:02", close: 105)),
+            "/quote/SAME": (200, quote("2026/10/05 10:00")),
+            "/quote/^TWII": (200, quote("2026/10/05 10:02", market: true, close: 102))],
+            delays: ["/quote/TEST": 2.8, "/quote/FAST": 0.05, "/quote/SAME": 0.1])
+        let ui = uiObject(modelContext: context, priceCheckSimulation: sim, priceCheckClock: { next })
+        NotificationCenter.default.removeObserver(ui)
+        ui.startDailyPriceUpdate(stocks: stocks)
+        try await waitUntil { !ui.hasRetainedPresentation(for: fast) && UpdateURLProtocol.requestedPaths.contains("/quote/FAST") }
+        XCTAssertTrue(ui.isUpdatingPrices, "A fast stock must be published before the round finishes")
+        XCTAssertTrue(ui.hasRetainedPresentation(for: slow), "Slow stock must still show its old result")
+        XCTAssertEqual(ui.latestVisibleTrade(for: fast)?.priceClose, 105)
+        XCTAssertEqual(ui.latestVisibleTrade(for: slow)?.priceClose, 100)
+        XCTAssertEqual(try Trade.last(in: context, for: fast)?.priceClose, 105)
+        XCTAssertNil(fast.technicalDirtyFrom)
+        XCTAssertNil(fast.simulationDirtyFrom)
+        XCTAssertEqual(UpdateURLProtocol.requestedPaths.first, "/quote/^TWII")
+        XCTAssertTrue(UpdateURLProtocol.requestedPaths.contains("/quote/TEST"), "HTTP requests remain parallel")
+        try await waitUntil { !ui.isUpdatingPrices }
+        XCTAssertFalse(ui.hasRetainedPresentation(for: slow))
+        XCTAssertFalse(ui.hasRetainedPresentation(for: unchanged))
+        XCTAssertEqual(try Trade.last(in: context, for: slow)?.priceClose, 104)
+        let same = try XCTUnwrap(Trade.last(in: context, for: unchanged))
+        XCTAssertEqual(same.priceClose, 100)
+        XCTAssertNotEqual(same.simMarketQuoteTime, oldMarketTime, "Changed market must replay unchanged stock")
+        XCTAssertNil(unchanged.simulationDirtyFrom)
+        XCTAssertEqual(sim.tech.yahooBatchSchedule.completedAt, next)
+        XCTAssertEqual(sim.tech.p10ExecutionCount - p10Count, 3)
+        XCTAssertEqual(ledger.scenarioTailReads, tailReads, "The progressive round must not reread the saved historical tail")
+        XCTAssertEqual(ledger.scenarioTailHits - tailHits, 3, "Every stock reuses its same-day tail")
+
+        // A later interrupted round must keep its earlier published stock
+        // coherent and never apply the outstanding slow replies.
+        let third = next.addingTimeInterval(130)
+        UpdateURLProtocol.configure([
+            "/quote/TEST": (200, quote("2026/10/05 10:04", close: 107)),
+            "/quote/FAST": (200, quote("2026/10/05 10:04", close: 106)),
+            "/quote/SAME": (200, quote("2026/10/05 10:04", close: 108)),
+            "/quote/^TWII": (200, quote("2026/10/05 10:04", market: true, close: 103))],
+            delays: ["/quote/TEST": 2.8, "/quote/FAST": 0.05, "/quote/SAME": 2.8])
+        XCTAssertTrue(ui.retainPriceUpdatePresentation(generation: 999))
+        var completed: [String] = []
+        let cancelled = await Task { @MainActor in
+            await sim.updateDailyPrices(stocks: stocks, clock: { third }, onStockPublished: { stock in
+                completed.append(stock.sId)
+                ui.publishProgressiveStock(stock, generation: 999)
+                withUnsafeCurrentTask { $0?.cancel() }
+            })
+        }.value
+        XCTAssertTrue(cancelled.twse.wasInterrupted)
+        XCTAssertEqual(completed, ["FAST"])
+        XCTAssertEqual(ui.latestVisibleTrade(for: fast)?.priceClose, 106)
+        XCTAssertFalse(ui.hasRetainedPresentation(for: fast))
+        XCTAssertTrue(ui.hasRetainedPresentation(for: slow))
+        XCTAssertEqual(try Trade.last(in: context, for: slow)?.priceClose, 104)
+        XCTAssertNil(fast.simulationDirtyFrom)
+        XCTAssertNotNil(slow.simulationDirtyFrom, "Unprocessed stock must retain shared-market recalculation debt.")
+        XCTAssertTrue(cancelled.twse.pendingCalculationStockIDs.contains(slow.sId))
     }
 
     func testIndividualButtonAfterYahooBatchKeepsOtherStockAndNextRoundIntact() async throws {

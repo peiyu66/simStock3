@@ -365,7 +365,10 @@ class simObject {
         confinesStockScope: Bool = false,
         onStockInputsSaved: ((TWSEMarketDayStatus) async -> Void)? = nil,
         onMarketInputsSaved: ((Bool) async -> Bool)? = nil,
-        protectBackgroundHistory: (() -> Bool)? = nil
+        protectBackgroundHistory: (() -> Bool)? = nil,
+        prepareProgressiveYahoo: ((TWSEMarketDayStatus) -> Bool)? = nil,
+        runProgressiveYahoo: ((@escaping (Stock) async -> Void) async -> Void)? = nil,
+        onStockPublished: ((Stock) -> Void)? = nil
     ) async -> TWSEUpdateSummary {
         let requestedStocks = (sourceStocks ?? self.stocks).filter { !$0.group.isEmpty }
         let allGroupedStocks = confinesStockScope ? requestedStocks
@@ -410,6 +413,7 @@ class simObject {
         }
         defer { tech.liveMarketContext = nil }
         var didRunStockQuotePhase = false
+        var progressiveYahoo = false
         // Do not plan from an expired snapshot while its refresh is suspended.
         let reads = OfficialPriceReadSession(context: context)
         let lookupReloadsBefore = tech.marketLookupReloadCount
@@ -688,9 +692,27 @@ class simObject {
 
             if !didRunStockQuotePhase && !Task.isCancelled {
                 didRunStockQuotePhase = true
-                if calendarDecision.status == .tradingDay, let onStockInputsSaved {
-                    await onStockInputsSaved(calendarDecision.status)
-                    reads.refreshChanges()
+                if calendarDecision.status == .tradingDay {
+                    // Do not move Yahoo ahead of a historical continuation or a
+                    // data-rule migration. Normal intraday rounds wait for all
+                    // official sources and the shared market quote first.
+                    if let prepareProgressiveYahoo, runProgressiveYahoo != nil,
+                       !confinesStockScope, onStockPublished != nil,
+                       asOf >= twDateTime.time0900(asOf), asOf < twDateTime.time1330(asOf),
+                       summary.remainingHistoryMonths == 0, summary.remainingRecentMonths == 0,
+                       !summary.reachedBatchLimit, !summary.historyCoverageSaveFailed,
+                       !targetStocks.contains(where: \.requiresHistoryRebuild),
+                       !tech.hasPendingDataRuleMigration(in: targetStocks),
+                       let marketPlan = marketStore.inputPlan(stocks: allGroupedStocks,
+                           through: marketCutoff, readSession: reads),
+                       !marketPlan.requiresTechnicalRebuild,
+                       marketPlan.months.allSatisfy({ $0 == marketPlan.targetMonth }) {
+                        progressiveYahoo = prepareProgressiveYahoo(calendarDecision.status)
+                    }
+                    if !progressiveYahoo, let onStockInputsSaved {
+                        await onStockInputsSaved(calendarDecision.status)
+                        reads.refreshChanges()
+                    }
                 }
                 // Keep saved stock inputs pending until the final market input.
                 // The common tail also calculates available data after source
@@ -791,94 +813,148 @@ class simObject {
         }
         summary.market = marketSummary
 
-        let calculationStocks = Task.isCancelled ? [] : targetStocks
-        // Capture saved-source evidence before marking derived work dirty.
-        let liveReadyStockIDs = Set(calculationStocks.filter { stockInputsReady(for: $0) }.map(\.sId))
-        // Availability is evaluated by date inside the executor. Neither a
-        // remaining download month nor an absent market may block stock T.
-        if !calculationStocks.isEmpty {
-            if tech.liveMarketContext != nil {
-                for stock in calculationStocks {
-                    guard let latest = try? Trade.last(in: context, for: stock),
-                          twDateTime.startOfDay(latest.dateTime) == twDateTime.startOfDay(asOf) else { continue }
-                    let market = tech.marketReadinessObservation(on: latest.dateTime)
-                    if latest.simMarketSourceDate == nil
-                        || latest.simMarketSourceDate != market?.date
-                        || latest.simMarketQuoteTime != market?.quoteTime {
-                        let today = twDateTime.startOfDay(asOf)
-                        stock.simulationDirtyFrom = min(stock.simulationDirtyFrom ?? today, today)
-                    }
-                }
-            }
-            var recalculationFailedStockIDs: Set<String> = []
-            let recalculationStocks = tech.stocksRequiringRecalculation(in: calculationStocks, readSession: reads)
-            // Yahoo and a late shared market input can create work after the
-            // source-phase plan was frozen. Count the actual final replay list.
-            let recalculationProgress = OperationProgress(subjects:
-                recalculationStocks.map { .stock($0.sId) })
-            tech.countTWSE = recalculationStocks.count
-            tech.progressTWSE = 0
-            for stock in recalculationStocks {
-                if Task.isCancelled { break }
-                let live = tech.liveMarketContext
-                let canUseLiveInputs = liveMarketInputsReady && liveReadyStockIDs.contains(stock.sId)
-                if live != nil && !canUseLiveInputs { tech.liveMarketContext = nil }
-                defer { tech.liveMarketContext = live }
-                tech.progressTWSE = recalculationProgress.position(of: .stock(stock.sId)) ?? 0
-                let neededDataRuleMigration = tech.hasPendingDataRuleMigration(in: [stock])
-                do {
-                    let actions = try await tech.recoverOrMigrateRecalculationState(for: stock, readSession: reads) { message in
-                        (onRecalculationProgress ?? onProgress)?(recalculationProgress.message(for: .stock(stock.sId),
-                            "\(stock.sId) \(stock.sName) \(message)"))
-                    }
-                    summary.userActions.merge(actions)
-                    let trace = tech.lastRecalculationTrace
-                    if !trace.technicalDates.isEmpty || !trace.simulationDates.isEmpty {
-                        summary.calculatedStockIDs.insert(stock.sId)
-                    }
-                    if !stock.calculationWindow.hasSimulationDates {
-                        summary.technicalOnlyStockIDs.insert(stock.sId)
-                    }
-                    if neededDataRuleMigration,
-                       !tech.hasPendingDataRuleMigration(in: [stock]) {
-                        summary.migratedDataRuleStocks += 1
-                    }
-                } catch {
-                    tech.errorTWSE += 1
-                    recalculationFailedStockIDs.insert(stock.sId)
-                    (onRecalculationProgress ?? onProgress)?(recalculationProgress.message(for: .stock(stock.sId),
-                        "\(stock.sId) \(stock.sName) 重算恢復失敗"))
-                    simLog.addLog("\(stock.sId)\(stock.sName) 重算恢復失敗：\(error)")
-                }
-            }
-            summary.realtimeBlockedStockIDs.formUnion(recalculationFailedStockIDs)
-            summary.pendingCalculationStockIDs.formUnion(recalculationFailedStockIDs)
-            summary.pendingCalculationStockIDs.formUnion(calculationStocks.filter {
-                tech.hasPendingDataRecalculation(in: [$0])
-            }.map(\.sId))
-            summary.realtimeBlockedStockIDs.formUnion(calculationStocks.filter {
-                tech.hasPendingDataRecalculation(in: [$0])
-            }.map(\.sId))
-        } else {
-            summary.realtimeBlockedStockIDs.formUnion(targetStocks.map(\.sId))
-            if Task.isCancelled {
-                (onRecalculationProgress ?? onProgress)?("更新已中斷，已保存行情與待重算範圍")
+        var recalculationFailedStockIDs: Set<String> = []
+        var progressiveHandledIDs: Set<String> = []
+
+        func markMarketDependency(_ stock: Stock) {
+            guard tech.liveMarketContext != nil,
+                  let latest = try? Trade.last(in: context, for: stock),
+                  twDateTime.startOfDay(latest.dateTime) == twDateTime.startOfDay(asOf) else { return }
+            let market = tech.marketReadinessObservation(on: latest.dateTime)
+            if latest.simMarketSourceDate == nil
+                || latest.simMarketSourceDate != market?.date
+                || latest.simMarketQuoteTime != market?.quoteTime {
+                let today = twDateTime.startOfDay(asOf)
+                stock.simulationDirtyFrom = min(stock.simulationDirtyFrom ?? today, today)
             }
         }
-        let readyStocks = calculationStocks.filter { stock in
+
+        func settleRecalculation(_ stock: Stock, canUseLiveInputs: Bool,
+                                 progress: OperationProgress) async {
+            guard !Task.isCancelled else { return }
+            let live = tech.liveMarketContext
+            if live != nil && !canUseLiveInputs { tech.liveMarketContext = nil }
+            defer { tech.liveMarketContext = live }
+            tech.progressTWSE = progress.position(of: .stock(stock.sId)) ?? 0
+            let neededDataRuleMigration = tech.hasPendingDataRuleMigration(in: [stock])
+            do {
+                let actions = try await tech.recoverOrMigrateRecalculationState(for: stock, readSession: reads) { message in
+                    (onRecalculationProgress ?? onProgress)?(progress.message(for: .stock(stock.sId),
+                        "\(stock.sId) \(stock.sName) \(message)"))
+                }
+                summary.userActions.merge(actions)
+                let trace = tech.lastRecalculationTrace
+                if !trace.technicalDates.isEmpty || !trace.simulationDates.isEmpty {
+                    summary.calculatedStockIDs.insert(stock.sId)
+                }
+                if !stock.calculationWindow.hasSimulationDates {
+                    summary.technicalOnlyStockIDs.insert(stock.sId)
+                }
+                if neededDataRuleMigration, !tech.hasPendingDataRuleMigration(in: [stock]) {
+                    summary.migratedDataRuleStocks += 1
+                }
+            } catch {
+                tech.errorTWSE += 1
+                recalculationFailedStockIDs.insert(stock.sId)
+                (onRecalculationProgress ?? onProgress)?(progress.message(for: .stock(stock.sId),
+                    "\(stock.sId) \(stock.sName) 重算恢復失敗"))
+                simLog.addLog("\(stock.sId)\(stock.sName) 重算恢復失敗：\(error)")
+            }
+        }
+
+        func stockReady(_ stock: Stock) -> Bool {
             guard stockInputsReady(for: stock), !tech.hasPendingDataRecalculation(in: [stock]),
                   let last = try? Trade.last(in: context, for: stock) else { return false }
             return tech.marketReadinessObservation(on: last.dateTime)?.hasSimulationValues == true
         }
-        let readyIDs = Set(readyStocks.map(\.sId))
-        summary.realtimeBlockedStockIDs.formUnion(targetStocks.filter { !readyIDs.contains($0.sId) }.map(\.sId))
-        if tech.liveMarketContext != nil && !readyStocks.isEmpty {
-            tech.refreshLivePriceScenarios(readyStocks, readSession: reads)
-            for stock in readyStocks {
+
+        func refreshScenarios(_ stocks: [Stock]) {
+            guard tech.liveMarketContext != nil, !stocks.isEmpty else { return }
+            tech.refreshLivePriceScenarios(stocks, readSession: reads)
+            for stock in stocks {
                 if let latest = try? Trade.last(in: context, for: stock), latest.simMarketIsProvisional {
                     summary.provisionalStockIDs.insert(stock.sId)
                     if latest.isUsingPreviousMarketInput { summary.previousMarketStockIDs.insert(stock.sId) }
                 }
+            }
+        }
+
+        // Only the ordinary foreground mode reaches this hook, after every
+        // official source and the shared Yahoo market phase has finished.
+        if progressiveYahoo, !Task.isCancelled, let runProgressiveYahoo {
+            // A market revision invalidates every already-existing live stock,
+            // even one that has not received its Yahoo reply yet. Save those
+            // retry boundaries before publishing a different stock; cancellation
+            // must not leave a stale shared-market result looking authoritative.
+            for stock in targetStocks { markMarketDependency(stock) }
+            var canPublishProgressively = true
+            do {
+                if context.hasChanges { try context.save() }
+                reads.refreshChanges()
+            } catch {
+                canPublishProgressively = false
+                simLog.addLog("盤中大盤相依待算保存失敗，改由整批重算恢復：\(error)")
+            }
+            let progress = OperationProgress(subjects: targetStocks.map { .stock($0.sId) })
+            tech.countTWSE = progress.subjects.count
+            await runProgressiveYahoo { stock in
+                guard canPublishProgressively, !Task.isCancelled,
+                      !progressiveHandledIDs.contains(stock.sId) else { return }
+                reads.refreshChanges()
+                let canUseLiveInputs = liveMarketInputsReady && stockInputsReady(for: stock)
+                markMarketDependency(stock)
+                if !self.tech.stocksRequiringRecalculation(in: [stock], readSession: reads).isEmpty {
+                    await settleRecalculation(stock, canUseLiveInputs: canUseLiveInputs, progress: progress)
+                }
+                guard !Task.isCancelled else { return }
+                progressiveHandledIDs.insert(stock.sId)
+                if !recalculationFailedStockIDs.contains(stock.sId), stockReady(stock) {
+                    refreshScenarios([stock])
+                    if !self.context.hasChanges { onStockPublished?(stock) }
+                }
+                // Let SwiftUI present the completed stock while other HTTP
+                // requests are still in flight; no later raw quote has been applied.
+                await Task.yield()
+            }
+            reads.refreshChanges()
+        }
+
+        // Skip completed progressive inputs; unrequested stocks can still be
+        // affected by a market revision and need the same ordinary replay.
+        let calculationStocks = Task.isCancelled ? [] : targetStocks.filter { !progressiveHandledIDs.contains($0.sId) }
+        let liveReadyStockIDs = Set(calculationStocks.filter { stockInputsReady(for: $0) }.map(\.sId))
+        if !calculationStocks.isEmpty {
+            for stock in calculationStocks { markMarketDependency(stock) }
+            let recalculationStocks = tech.stocksRequiringRecalculation(in: calculationStocks, readSession: reads)
+            let recalculationProgress = OperationProgress(subjects: recalculationStocks.map { .stock($0.sId) })
+            tech.countTWSE = recalculationStocks.count
+            tech.progressTWSE = 0
+            for stock in recalculationStocks {
+                if Task.isCancelled { break }
+                await settleRecalculation(stock,
+                    canUseLiveInputs: liveMarketInputsReady && liveReadyStockIDs.contains(stock.sId),
+                    progress: recalculationProgress)
+            }
+        } else if Task.isCancelled {
+            summary.realtimeBlockedStockIDs.formUnion(targetStocks.map(\.sId))
+            (onRecalculationProgress ?? onProgress)?("更新已中斷，已保存行情與待重算範圍")
+        }
+        summary.realtimeBlockedStockIDs.formUnion(recalculationFailedStockIDs)
+        summary.pendingCalculationStockIDs.formUnion(recalculationFailedStockIDs)
+        summary.pendingCalculationStockIDs.formUnion(targetStocks.filter {
+            tech.hasPendingDataRecalculation(in: [$0])
+        }.map(\.sId))
+        summary.realtimeBlockedStockIDs.formUnion(summary.pendingCalculationStockIDs)
+        let readyStocks = targetStocks.filter { stock in
+            !Task.isCancelled && stockReady(stock)
+        }
+        let readyIDs = Set(readyStocks.map(\.sId))
+        summary.realtimeBlockedStockIDs.formUnion(targetStocks.filter { !readyIDs.contains($0.sId) }.map(\.sId))
+        let remainingReadyStocks = readyStocks.filter { !progressiveHandledIDs.contains($0.sId) }
+        refreshScenarios(remainingReadyStocks)
+        if progressiveYahoo, !context.hasChanges, !Task.isCancelled {
+            for stock in remainingReadyStocks where !recalculationFailedStockIDs.contains(stock.sId) {
+                onStockPublished?(stock)
             }
         }
         summary.wasInterrupted = Task.isCancelled
@@ -934,7 +1010,8 @@ class simObject {
         onProgress: ((String) -> Void)? = nil,
         onRecalculationProgress: ((String) -> Void)? = nil,
         onBatchCompletion: ((TWSEBatchProgress) async -> Int?)? = nil,
-        protectBackgroundHistory: (() -> Bool)? = nil
+        protectBackgroundHistory: (() -> Bool)? = nil,
+        onStockPublished: ((Stock) -> Void)? = nil
     ) async -> DailyPriceUpdateSummary {
         guard !dailyPriceUpdateActive, PriceUpdateLease.acquire(context) else {
             var interrupted = TWSEUpdateSummary(); interrupted.wasInterrupted = true
@@ -961,6 +1038,46 @@ class simObject {
         var dayStatus = TWSEMarketDayStatus.unknown
         var batchStartedAt: Date?
         var wholeYahooBatch = false
+        var plannedYahooStocks: [Stock] = []
+        var plannedAdded: Set<String> = []
+        func planGroupYahoo(_ status: TWSEMarketDayStatus, at now: Date) {
+            wholeYahooBatch = (recheckYahooTradingDay || self.tech.yahooSchedulingIsForeground)
+                && self.tech.yahooBatchSchedule.isDue(at: now, manual: recheckYahooTradingDay,
+                allowsPostCloseCatchUp: allowsPostCloseCatchUp)
+            plannedAdded = self.tech.yahooBatchSchedule.newlyAddedStockIDs
+            plannedYahooStocks = targetStocks.filter { stock in
+                guard wholeYahooBatch || plannedAdded.contains(stock.sId) else { return false }
+                let latest = try? Trade.last(in: self.context, for: stock)
+                let officialToday = latest?.dataSource == "TWSE"
+                    && latest.map { twDateTime.isSameDay($0.dateTime, now) } == true
+                let closeTime = latest?.dataSource == "yahoo" ? latest?.dateTime : nil
+                return DailyPriceUpdatePolicy.shouldRequestYahoo(marketStatus: status, asOf: now,
+                    hasOfficialDataForToday: officialToday, lastSuccessfulCloseRefresh: closeTime,
+                    calendar: twDateTime.calendar)
+            }
+        }
+        func runGroupYahoo(onSaved: ((Stock) async -> Void)? = nil) async {
+            let now = clock()
+            guard !Task.isCancelled, twDateTime.startOfDay(now) == updateDay else { return }
+            if wholeYahooBatch || !plannedYahooStocks.isEmpty { batchStartedAt = batchStartedAt ?? now }
+            let yahooStockIDs = Set(plannedYahooStocks.map(\.sId))
+            tech.yahooBatchSchedule.newlyAddedStockIDs.subtract(yahooStockIDs)
+            let start = ProcessInfo.processInfo.systemUptime
+            let result = await tech.updateYahooPrices(stocks: plannedYahooStocks, updateMarket: false,
+                asOf: now, rawPricesOnly: true,
+                permitsNextRequest: {
+                    recheckYahooTradingDay || (!wholeYahooBatch && !plannedAdded.isEmpty)
+                        || (self.tech.yahooSchedulingIsForeground && (allowsPostCloseCatchUp || clock() < YahooBatchSchedule.automaticEnd(clock())))
+                }, onProgress: onProgress, onStockQuoteSaved: onSaved)
+            // In the progressive path the market result already exists. Merge
+            // stock fields instead of overwriting the shared market phase.
+            yahooSummary.requestedStocks = result.requestedStocks
+            yahooSummary.successfulStockIDs = result.successfulStockIDs
+            yahooSummary.updatedStocks = result.updatedStocks
+            yahooSummary.quoteDates = result.quoteDates
+            yahooSummary.pausedForDay = yahooSummary.pausedForDay || result.pausedForDay
+            yahooSeconds += ProcessInfo.processInfo.systemUptime - start
+        }
         var twseSummary = await updateTWSEPrices(
             stocks: targetStocks, asOf: now, clock: clock, onProgress: onProgress,
             onRecalculationProgress: onRecalculationProgress, onBatchCompletion: onBatchCompletion,
@@ -992,31 +1109,8 @@ class simObject {
                     yahooSeconds += ProcessInfo.processInfo.systemUptime - start
                     return
                 }
-                wholeYahooBatch = (recheckYahooTradingDay || self.tech.yahooSchedulingIsForeground)
-                    && self.tech.yahooBatchSchedule.isDue(at: now, manual: recheckYahooTradingDay,
-                    allowsPostCloseCatchUp: allowsPostCloseCatchUp)
-                let added = self.tech.yahooBatchSchedule.newlyAddedStockIDs
-                let yahooStocks = targetStocks.filter { stock in
-                    guard wholeYahooBatch || added.contains(stock.sId) else { return false }
-                    let latest = try? Trade.last(in: self.context, for: stock)
-                    let officialToday = latest?.dataSource == "TWSE"
-                        && latest.map { twDateTime.isSameDay($0.dateTime, now) } == true
-                    let closeTime = latest?.dataSource == "yahoo" ? latest?.dateTime : nil
-                    return DailyPriceUpdatePolicy.shouldRequestYahoo(marketStatus: status, asOf: now,
-                        hasOfficialDataForToday: officialToday, lastSuccessfulCloseRefresh: closeTime,
-                        calendar: twDateTime.calendar)
-                }
-                if wholeYahooBatch || !yahooStocks.isEmpty { batchStartedAt = now }
-                let yahooStockIDs = Set(yahooStocks.map(\.sId))
-                self.tech.yahooBatchSchedule.newlyAddedStockIDs.subtract(yahooStockIDs)
-                let start = ProcessInfo.processInfo.systemUptime
-                yahooSummary = await self.tech.updateYahooPrices(stocks: yahooStocks, updateMarket: false,
-                    asOf: now, rawPricesOnly: true,
-                    permitsNextRequest: {
-                        recheckYahooTradingDay || (!wholeYahooBatch && !added.isEmpty)
-                            || (self.tech.yahooSchedulingIsForeground && (allowsPostCloseCatchUp || clock() < YahooBatchSchedule.automaticEnd(clock())))
-                    }, onProgress: onProgress)
-                yahooSeconds += ProcessInfo.processInfo.systemUptime - start
+                planGroupYahoo(status, at: now)
+                await runGroupYahoo()
             },
             onMarketInputsSaved: { ready in
                 let now = clock()
@@ -1043,7 +1137,24 @@ class simObject {
                 yahooSeconds += ProcessInfo.processInfo.systemUptime - start
                 return market.marketUpdated
             },
-            protectBackgroundHistory: protectBackgroundHistory
+            protectBackgroundHistory: protectBackgroundHistory,
+            prepareProgressiveYahoo: { status in
+                let now = clock()
+                guard onStockPublished != nil, !confinesStockScope,
+                      self.tech.yahooSchedulingIsForeground,
+                      status == .tradingDay, twDateTime.startOfDay(now) == updateDay,
+                      now >= twDateTime.time0900(now), now < twDateTime.time1330(now),
+                      !yahooSummary.pausedForDay else { return false }
+                dayStatus = status
+                planGroupYahoo(status, at: now)
+                guard wholeYahooBatch, !plannedYahooStocks.isEmpty else { return false }
+                // Capture batch timing before the market request rather than
+                // letting the market phase reset the shared schedule.
+                batchStartedAt = now
+                return true
+            },
+            runProgressiveYahoo: { completion in await runGroupYahoo(onSaved: completion) },
+            onStockPublished: onStockPublished
         )
         if let batchStartedAt {
             tech.yahooBatchSchedule.finish(startedAt: batchStartedAt, endedAt: clock())

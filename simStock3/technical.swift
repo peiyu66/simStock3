@@ -997,7 +997,8 @@ class Technical {
         calculateMarketTechnical: Bool = true,
         checksMarketHolidayFallback: Bool = true,
         permitsNextRequest: () -> Bool = { true },
-        onProgress: ((String) -> Void)? = nil
+        onProgress: ((String) -> Void)? = nil,
+        onStockQuoteSaved: ((Stock) async -> Void)? = nil
     ) async -> YahooUpdateSummary {
         // Raw source stages share the daily pipeline's scheduling lifecycle.
         if !rawPricesOnly { invalidateTimer() }
@@ -1051,6 +1052,9 @@ class Technical {
                 if result.succeeded { summary.successfulStockIDs.insert(stock.sId) }
                 if result.updated { summary.updatedStocks += 1 }
                 _ = enqueueNext()
+                // Refill the HTTP slot before processing the saved stock. Network
+                // requests remain parallel; all persistence/replay stays serial on MainActor.
+                if let onStockQuoteSaved, !Task.isCancelled { await onStockQuoteSaved(stock) }
             }
         }
         // Keep the observable summary in input order, independently of HTTP completion order.

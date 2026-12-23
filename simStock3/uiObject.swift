@@ -222,6 +222,16 @@ class uiObject: ObservableObject {
         invalidateOrderedTradeCache()
     }
 
+    // A completed ordinary intraday stock may replace only its own snapshot.
+    // The generation, save and dirty checks are identical to final publication.
+    func publishProgressiveStock(_ stock: Stock, generation: Int) {
+        guard generation == presentationGeneration, !Task.isCancelled,
+              !context.hasChanges, !hasPendingResults(for: stock) else { return }
+        stock.retainedPresentation = nil
+        retainedPresentations.removeValue(forKey: stock.sId)
+        invalidateOrderedTradeCache(for: stock.sId)
+    }
+
     func presentationMarketDay(for trade: Trade, allowRecordedSource: Bool = false) -> MarketDay? {
         guard let retained = retainedPresentations[trade.stock.sId] else {
             return allowRecordedSource ? (try? trade.marketDayForDisplay(in: context))
@@ -1083,6 +1093,10 @@ class uiObject: ObservableObject {
                     guard let self else { return nil }
                     return await self.requestTWSEBatchContinuation(progress, stocks: updateStocks,
                         preservesBatchQueue: confinesStockScope)
+                },
+                onStockPublished: { [weak self] stock in
+                    guard let self, generation == self.priceCheckGeneration else { return }
+                    self.publishProgressiveStock(stock, generation: generation)
                 }
             )
             guard generation == priceCheckGeneration else { return }
