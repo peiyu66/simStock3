@@ -82,6 +82,11 @@ nonisolated struct PriceUpdateLifecycleGate {
     var pageShowsTechnical = false
     var pageTechnicalDate: Date?
     var splitColumnVisibility: NavigationSplitViewVisibility = .all
+
+    func selectStock(_ stockID: String) {
+        selectedStockID = stockID
+        if singleColumnPath != [stockID] { singleColumnPath = [stockID] }
+    }
 }
 
 struct viewList: View {
@@ -646,8 +651,7 @@ struct viewList: View {
     }
 
     private func selectStockForPage(_ stockID: String) {
-        navigation.selectedStockID = stockID
-        synchronizeSingleColumnPath(with: stockID)
+        navigation.selectStock(stockID)
     }
 
     private func synchronizeSingleColumnPath(with stockID: String) {

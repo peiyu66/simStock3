@@ -136,6 +136,47 @@ final class TradePresentationWindowTests: XCTestCase {
         XCTAssertEqual(f.ui.cachedOrderedTrades(for: f.stock)?.map(\.dateTime), [first.dateTime])
     }
 
+    func testUnrelatedSavedStockDoesNotInvalidateVisibleStockCache() async throws {
+        let f = try fixture()
+        defer { withExtendedLifetime(f.container) {} }
+        let selected = row("2024/06/15", fixture: f)
+        let other = Stock(sId: "OTHER", sName: "另一股", group: "測試",
+            dateFirst: f.stock.dateFirst, dateStart: f.stock.dateStart, simMoneyBase: 100)
+        f.context.insert(other)
+        let otherFixture = Fixture(container: f.container, stock: other, ui: f.ui)
+        let existing = row("2024/06/15", fixture: otherFixture)
+        try f.context.save()
+        f.ui.storeOrderedTrades([selected], for: f.stock)
+        f.ui.storeOrderedTrades([existing], for: other)
+        let selectedRevision = f.ui.orderedTradeCacheRevision(for: f.stock.sId)
+        let otherRevision = f.ui.orderedTradeCacheRevision(for: other.sId)
+
+        // A calculation save for B is not an instruction to reload A.
+        existing.simAmtBalance = 123
+        try f.context.save()
+        XCTAssertEqual(f.ui.orderedTradeCacheRevision(for: f.stock.sId), selectedRevision)
+        XCTAssertEqual(f.ui.cachedOrderedTrades(for: f.stock)?.first?.dateTime, selected.dateTime)
+        XCTAssertGreaterThan(f.ui.orderedTradeCacheRevision(for: other.sId), otherRevision)
+        XCTAssertNil(f.ui.cachedOrderedTrades(for: other))
+
+        // Saved membership changes must still invalidate B, including an
+        // insertion committed before the next cache lookup.
+        f.ui.storeOrderedTrades([existing], for: other)
+        let inserted = row("2024/06/16", fixture: otherFixture)
+        try f.context.save()
+        XCTAssertNil(f.ui.cachedOrderedTrades(for: other))
+        XCTAssertEqual(f.ui.orderedTradeCacheRevision(for: f.stock.sId), selectedRevision)
+        f.ui.storeOrderedTrades([existing, inserted], for: other)
+        f.context.delete(existing)
+        try f.context.save()
+        XCTAssertNil(f.ui.cachedOrderedTrades(for: other))
+        XCTAssertEqual(f.ui.orderedTradeCacheRevision(for: f.stock.sId), selectedRevision)
+
+        f.ui.invalidateOrderedTradeCache()
+        XCTAssertGreaterThan(f.ui.orderedTradeCacheRevision(for: f.stock.sId), selectedRevision)
+        XCTAssertNil(f.ui.cachedOrderedTrades(for: f.stock))
+    }
+
     func testFiniteDirtyBlocksAffectedDaysWithoutBlockingValidEarlierDates() async throws {
         let f = try fixture()
         defer { withExtendedLifetime(f.container) {} }

@@ -216,10 +216,15 @@ class uiObject: ObservableObject {
               !context.hasChanges else { return }
         for stock in (confinedStocks ?? sim.getStocks()) where !failedStockIDs.contains(stock.sId)
             && !hasPendingResults(for: stock) {
+            let hadRetainedPresentation = retainedPresentations[stock.sId] != nil
             stock.retainedPresentation = nil
             retainedPresentations.removeValue(forKey: stock.sId)
+            // A progressive result already published earlier in this round
+            // must not force its page to fetch history again at batch end.
+            if hadRetainedPresentation {
+                invalidateOrderedTradeCache(for: stock.sId, notifyEvenIfUncached: true)
+            }
         }
-        invalidateOrderedTradeCache()
     }
 
     // A completed ordinary intraday stock may replace only its own snapshot.
@@ -229,7 +234,7 @@ class uiObject: ObservableObject {
               !context.hasChanges, !hasPendingResults(for: stock) else { return }
         stock.retainedPresentation = nil
         retainedPresentations.removeValue(forKey: stock.sId)
-        invalidateOrderedTradeCache(for: stock.sId)
+        invalidateOrderedTradeCache(for: stock.sId, notifyEvenIfUncached: true)
     }
 
     func presentationMarketDay(for trade: Trade, allowRecordedSource: Bool = false) -> MarketDay? {
@@ -282,8 +287,19 @@ class uiObject: ObservableObject {
     }
     private var orderedTradeCache: [String: OrderedTradeCacheEntry] = [:]
     private var orderedTradeCacheOrder: [String] = []
+    private var presentationCacheWillSaveSubscription: AnyCancellable?
     private var presentationCacheSaveSubscription: AnyCancellable?
+    private var pendingPresentationSaveScope: Set<String>?
+    private var globalOrderedTradeCacheRevision = 0
+    private var stockOrderedTradeCacheRevisions: [String: Int] = [:]
     @Published private(set) var orderedTradeCacheRevision = 0
+
+    /// A view observes only its stock and genuinely global invalidations.
+    /// The published sequence also notifies SwiftUI that the scoped value
+    /// may have changed, without forcing an unrelated page to reload.
+    func orderedTradeCacheRevision(for stockID: String) -> Int {
+        max(globalOrderedTradeCacheRevision, stockOrderedTradeCacheRevisions[stockID] ?? 0)
+    }
     private let stockCatalogUpdater: StockCatalogUpdater
     private var simulationOperation: SimulationDataOperation?
     private var pendingMigrationPriceUpdate: (
@@ -424,17 +440,19 @@ class uiObject: ObservableObject {
 
     func storeOrderedTrades(_ trades: [Trade], for stock: Stock) {
         let stockID = stock.sId
-        let entry = withObservationTracking {
-            let start = twDateTime.startOfDay(stock.dateRequestStart)
-            // Scalar input writes publish through the per-stock signal; do
-            // not expand retained history to observe future corrections.
+        // Only observe this stock's input signal and request-window bound.
+        // Observing the context's inserted/deleted arrays (even when filtered
+        // to stockID) subscribes every cached stock to another stock's save.
+        // Membership is checked explicitly on lookup and on save instead.
+        let start = withObservationTracking {
             _ = stock.tradeInputChanges.revision
-            return OrderedTradeCacheEntry(requestStart: start,
-                trades: visibleTrades(trades, for: stock).sorted { $0.dateTime > $1.dateTime },
-                pendingMembership: pendingTradeMembership(for: stockID))
+            return twDateTime.startOfDay(stock.dateRequestStart)
         } onChange: { [weak self] in
             MainActor.assumeIsolated { self?.invalidateOrderedTradeCache(for: stockID) }
         }
+        let entry = OrderedTradeCacheEntry(requestStart: start,
+            trades: visibleTrades(trades, for: stock).sorted { $0.dateTime > $1.dateTime },
+            pendingMembership: pendingTradeMembership(for: stockID))
         orderedTradeCache[stockID] = entry
         orderedTradeCacheOrder.removeAll { $0 == stockID }
         orderedTradeCacheOrder.append(stockID)
@@ -448,13 +466,19 @@ class uiObject: ObservableObject {
     func invalidateOrderedTradeCache() {
         orderedTradeCache.removeAll(keepingCapacity: true)
         orderedTradeCacheOrder.removeAll(keepingCapacity: true)
-        orderedTradeCacheRevision &+= 1
+        let revision = orderedTradeCacheRevision &+ 1
+        globalOrderedTradeCacheRevision = revision
+        stockOrderedTradeCacheRevisions.removeAll(keepingCapacity: true)
+        orderedTradeCacheRevision = revision
     }
 
-    private func invalidateOrderedTradeCache(for stockID: String) {
-        guard orderedTradeCache.removeValue(forKey: stockID) != nil else { return }
+    private func invalidateOrderedTradeCache(for stockID: String, notifyEvenIfUncached: Bool = false) {
+        let wasCached = orderedTradeCache.removeValue(forKey: stockID) != nil
+        guard wasCached || notifyEvenIfUncached else { return }
         orderedTradeCacheOrder.removeAll { $0 == stockID }
-        orderedTradeCacheRevision &+= 1
+        let revision = orderedTradeCacheRevision &+ 1
+        stockOrderedTradeCacheRevisions[stockID] = revision
+        orderedTradeCacheRevision = revision
     }
 
     private func pendingTradeMembership(for stockID: String) -> PendingTradeMembership {
@@ -537,13 +561,43 @@ class uiObject: ObservableObject {
     }
 
     private func configureObservers() {
-        // A save clears inserted/deletedModelsArray. Invalidate here as well so
-        // an insertion followed by save before the next read cannot be missed.
+        // A save clears inserted/deletedModelsArray; capture affected stock
+        // identities before it commits, then invalidate only those entries.
+        // A stock field update alone does not alter list membership; changes
+        // to its window are already observed by storeOrderedTrades.
+        // MarketDay is a shared input, not a Trade list membership change.
+        // Its dependent stocks publish their recalculated presentation later.
+        presentationCacheWillSaveSubscription = NotificationCenter.default
+            .publisher(for: ModelContext.willSave, object: context)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                let models = self.context.insertedModelsArray + self.context.deletedModelsArray
+                let changed = self.context.changedModelsArray
+                var affected: Set<String> = []
+                for model in models + changed {
+                    if let trade = model as? Trade {
+                        affected.insert(trade.stock.sId)
+                    }
+                }
+                for model in models {
+                    if let stock = model as? Stock { affected.insert(stock.sId) }
+                }
+                self.pendingPresentationSaveScope = affected
+            }
         presentationCacheSaveSubscription = NotificationCenter.default
             .publisher(for: ModelContext.didSave, object: context)
             .sink { [weak self] _ in
-                guard let self, !self.orderedTradeCache.isEmpty else { return }
-                self.invalidateOrderedTradeCache()
+                guard let self else { return }
+                let affected = self.pendingPresentationSaveScope
+                self.pendingPresentationSaveScope = nil
+                guard !self.orderedTradeCache.isEmpty else { return }
+                if let affected {
+                    for stockID in affected { self.invalidateOrderedTradeCache(for: stockID) }
+                } else {
+                    // No observed pre-save identity set: fail closed rather
+                    // than risk keeping a deleted/inserted row in the UI.
+                    self.invalidateOrderedTradeCache()
+                }
             }
         BackgroundCloseRuntime.shared.attach(self)
         backgroundCloseActive = BackgroundCloseRuntime.shared.isRunning
@@ -1030,7 +1084,11 @@ class uiObject: ObservableObject {
             cancelScheduledOfficialCloseUpdate()
         }
 
-        invalidateOrderedTradeCache()
+        if confinesStockScope {
+            for stock in updateStocks { invalidateOrderedTradeCache(for: stock.sId) }
+        } else {
+            invalidateOrderedTradeCache()
+        }
         isConfinedPriceUpdate = confinesStockScope
         isUpdatingPrices = true
         isMigratingSimulationData = false

@@ -95,7 +95,7 @@ struct viewPage: View {
            cachedTrades != nil,
            orderedTradesStockID == stock.sId,
            orderedTradesRequestStart == twDateTime.startOfDay(stock.dateRequestStart),
-           orderedTradesCacheRevision == ui.orderedTradeCacheRevision,
+           orderedTradesCacheRevision == ui.orderedTradeCacheRevision(for: stock.sId),
            !orderedTrades.isEmpty {
             if resolveSelection {
                 setSelectedTrade(
@@ -127,7 +127,7 @@ struct viewPage: View {
         orderedTrades = trades
         orderedTradesStockID = stock.sId
         orderedTradesRequestStart = twDateTime.startOfDay(stock.dateRequestStart)
-        orderedTradesCacheRevision = ui.orderedTradeCacheRevision
+        orderedTradesCacheRevision = ui.orderedTradeCacheRevision(for: stock.sId)
         if resolveSelection || !trades.contains(where: { $0.date == selectedTradeDate }) {
             setSelectedTrade(
                 resolvedTradeDate(
@@ -284,8 +284,8 @@ struct viewPage: View {
                 .onChange(of: stock.dateRequestStart) { _, _ in
                     reloadOrderedTrades(resolveSelection: true, force: true)
                 }
-                .onChange(of: ui.orderedTradeCacheRevision) { _, _ in
-                    reloadOrderedTrades(resolveSelection: true, force: true)
+                .onChange(of: ui.orderedTradeCacheRevision(for: stock.sId)) { _, _ in
+                    reloadOrderedTrades(resolveSelection: true)
                 }
             }
 
@@ -317,7 +317,9 @@ struct viewPage: View {
             let didFinishUpdating = priceUpdateIsRunning && !isUpdating
             priceUpdateIsRunning = isUpdating
             if didFinishUpdating {
-                reloadOrderedTrades(resolveSelection: false, force: true)
+                // The save/publication path already invalidated this stock
+                // if required. Do not reread an already-current progressive page.
+                reloadOrderedTrades(resolveSelection: false)
             }
         }
         .onReceive(ui.$priceUpdateMessage) { message in

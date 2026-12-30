@@ -85,7 +85,8 @@ final class ForegroundPriceUpdateTests: XCTestCase {
         return (TWSETradingCalendar(fileURL: file, session: session, clock: { now }), file)
     }
     private func fixture(calendar: TWSETradingCalendar, session: URLSession,
-                         lastStockDay: String = "2026/10/02 13:30", storeURL: URL? = nil) throws -> (ModelContainer, simObject, Stock) {
+                         lastStockDay: String = "2026/10/02 13:30", storeURL: URL? = nil,
+                         denseHistory: Bool = false) throws -> (ModelContainer, simObject, Stock) {
         let schema = Schema([Stock.self, Trade.self, MarketDay.self])
         let configuration = storeURL.map { ModelConfiguration(schema: schema, url: $0) }
             ?? ModelConfiguration(isStoredInMemoryOnly: true)
@@ -93,20 +94,32 @@ final class ForegroundPriceUpdateTests: XCTestCase {
         let context = container.mainContext
         // A valid market fixture uses real bounded calculation with sufficient
         // preparation, not two warmup rows that masquerade as an available phase.
-        let firstMarket = date("2025/10/01 13:30")
+        let firstMarket = date(denseHistory ? "2016/10/03 13:30" : "2025/10/01 13:30")
+        let marketEnd = min(date(lastStockDay), date("2026/10/02 13:30"))
+        var denseDates: [Date] = []
+        if denseHistory {
+            var day = firstMarket
+            while day <= marketEnd {
+                let weekday = twDateTime.calendar.component(.weekday, from: day)
+                if weekday != 1 && weekday != 7 { denseDates.append(day) }
+                day = twDateTime.calendar.date(byAdding: .day, value: 1, to: day)!
+            }
+        }
         let marketDates = Set((1...249).map {
             twDateTime.calendar.date(byAdding: .day, value: -$0, to: firstMarket)!
-        } + [firstMarket, date("2026/10/02 13:30"), min(date(lastStockDay), date("2026/10/02 13:30"))])
+        } + [firstMarket, date("2026/10/02 13:30"), marketEnd] + denseDates)
         let market = MarketDataStore(modelContext: context)
         _ = try market.applyOfficialRecords(marketDates.sorted().map {
             .init(date: $0, open: 100, high: 101, low: 99, close: 100)
         })
         try market.rebuildPricePath()
         let stock = Stock(sId: "TEST", sName: "測試", group: "A",
-            dateFirst: date("2025/10/01 00:00"), dateStart: date("2026/10/01 00:00"))
+            dateFirst: date(denseHistory ? "2016/10/03 00:00" : "2025/10/01 00:00"),
+            dateStart: date(denseHistory ? "2017/10/03 00:00" : "2026/10/01 00:00"))
         context.insert(stock)
-        for value in ["2025/10/01 13:30", lastStockDay] {
-            let trade = Trade(stock: stock, dateTime: date(value))
+        let stockDates = denseHistory ? denseDates : [date("2025/10/01 13:30"), date(lastStockDay)]
+        for value in stockDates {
+            let trade = Trade(stock: stock, dateTime: value)
             trade.priceClose = 100; trade.priceOpen = 100; trade.priceHigh = 101; trade.priceLow = 99
             trade.dataSource = "TWSE"
             context.insert(trade)
@@ -1564,6 +1577,14 @@ final class ForegroundPriceUpdateTests: XCTestCase {
     }
 
     func testOrdinaryIntradayPublishesFastStockBeforeSlowStockAndUsesNewMarket() async throws {
+        try await verifyProgressiveNavigation(denseHistory: false)
+    }
+
+    func testDenseHistoryIntradayNavigationAndPresentationCache() async throws {
+        try await verifyProgressiveNavigation(denseHistory: true)
+    }
+
+    private func verifyProgressiveNavigation(denseHistory: Bool) async throws {
         let now = date("2026/10/05 10:00"), session = session()
         let (calendar, file) = try calendar(now: now, session: session)
         defer { try? FileManager.default.removeItem(at: file); session.invalidateAndCancel() }
@@ -1572,7 +1593,7 @@ final class ForegroundPriceUpdateTests: XCTestCase {
         // Persistent synthetic store allows the same SwiftData journal-backed
         // historical-tail cache used in production to be exercised.
         let (container, sim, slow) = try fixture(calendar: calendar, session: session,
-            storeURL: dir.appendingPathComponent("progressive.store"))
+            storeURL: dir.appendingPathComponent("progressive.store"), denseHistory: denseHistory)
         defer { sim.tech.invalidateTimer(); withExtendedLifetime(container) {} }
         let context = container.mainContext
         func copyStock(_ id: String) throws -> Stock {
@@ -1587,11 +1608,20 @@ final class ForegroundPriceUpdateTests: XCTestCase {
                 trade.dataSource = "TWSE"; context.insert(trade)
             }
             try context.save()
+            if denseHistory {
+                _ = try Technical(modelContext: context).recalculate(stock: stock,
+                    plan: .init(technical: .all, simulation: .all))
+            }
             return stock
         }
         let fast = try copyStock("FAST")
         let unchanged = try copyStock("SAME")
         let stocks = [slow, fast, unchanged]
+        if denseHistory {
+            let count = try Trade.fetch(in: context, for: slow).count
+            XCTAssertGreaterThan(count, 2_300)
+            print("PROGRESSIVE_DENSE_HISTORY perStockRows=\(count)")
+        }
         UpdateURLProtocol.configure([
             "/quote/TEST": (200, quote("2026/10/05 10:00")),
             "/quote/FAST": (200, quote("2026/10/05 10:00")),
@@ -1614,9 +1644,35 @@ final class ForegroundPriceUpdateTests: XCTestCase {
             delays: ["/quote/TEST": 2.8, "/quote/FAST": 0.05, "/quote/SAME": 0.1])
         let ui = uiObject(modelContext: context, priceCheckSimulation: sim, priceCheckClock: { next })
         NotificationCenter.default.removeObserver(ui)
+        let navigation = StockListNavigation()
+        navigation.selectStock(slow.sId)
+        let heartbeat = Task { @MainActor in
+            var largestGap: TimeInterval = 0
+            var samples = 0
+            var last = ProcessInfo.processInfo.systemUptime
+            while ui.isUpdatingPrices && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(16))
+                let now = ProcessInfo.processInfo.systemUptime
+                largestGap = max(largestGap, now - last)
+                last = now
+                samples += 1
+            }
+            return (samples, largestGap)
+        }
         ui.startDailyPriceUpdate(stocks: stocks)
+        defer { heartbeat.cancel() }
+        try await waitUntil { ui.hasRetainedPresentation(for: slow) && ui.hasRetainedPresentation(for: fast) }
+        ui.storeOrderedTrades(try Trade.fetchCalculationWindow(in: context, for: slow), for: slow)
+        ui.storeOrderedTrades(try Trade.fetchCalculationWindow(in: context, for: fast), for: fast)
+        let slowRevision = ui.orderedTradeCacheRevision(for: slow.sId)
+        let fastRevision = ui.orderedTradeCacheRevision(for: fast.sId)
         try await waitUntil { !ui.hasRetainedPresentation(for: fast) && UpdateURLProtocol.requestedPaths.contains("/quote/FAST") }
         XCTAssertTrue(ui.isUpdatingPrices, "A fast stock must be published before the round finishes")
+        XCTAssertEqual(ui.orderedTradeCacheRevision(for: slow.sId), slowRevision,
+                       "Other stocks' publication must not trigger a full reload of the stock being viewed")
+        XCTAssertNotNil(ui.cachedOrderedTrades(for: slow))
+        XCTAssertGreaterThan(ui.orderedTradeCacheRevision(for: fast.sId), fastRevision)
+        XCTAssertNil(ui.cachedOrderedTrades(for: fast))
         XCTAssertTrue(ui.hasRetainedPresentation(for: slow), "Slow stock must still show its old result")
         XCTAssertEqual(ui.latestVisibleTrade(for: fast)?.priceClose, 105)
         XCTAssertEqual(ui.latestVisibleTrade(for: slow)?.priceClose, 100)
@@ -1625,7 +1681,24 @@ final class ForegroundPriceUpdateTests: XCTestCase {
         XCTAssertNil(fast.simulationDirtyFrom)
         XCTAssertEqual(UpdateURLProtocol.requestedPaths.first, "/quote/^TWII")
         XCTAssertTrue(UpdateURLProtocol.requestedPaths.contains("/quote/TEST"), "HTTP requests remain parallel")
+        // Invoke the same selection action used by the sidebar while the
+        // slow stock is still downloading, and browse the completed result.
+        navigation.selectStock(fast.sId)
+        XCTAssertEqual(navigation.selectedStockID, fast.sId)
+        XCTAssertEqual(navigation.singleColumnPath, [fast.sId])
+        ui.storeOrderedTrades(try Trade.fetchCalculationWindow(in: context, for: fast), for: fast)
+        let completedFastRevision = ui.orderedTradeCacheRevision(for: fast.sId)
+        navigation.selectStock(slow.sId)
+        XCTAssertEqual(navigation.selectedStockID, slow.sId)
+        navigation.selectStock(fast.sId)
+        XCTAssertEqual(navigation.selectedStockID, fast.sId)
         try await waitUntil { !ui.isUpdatingPrices }
+        let (samples, largestGap) = await heartbeat.value
+        print("PROGRESSIVE_MAIN_ACTOR_HEARTBEAT denseHistory=\(denseHistory) samples=\(samples) maxGapMs=\(largestGap * 1000)")
+        XCTAssertGreaterThan(samples, 0)
+        XCTAssertEqual(ui.orderedTradeCacheRevision(for: fast.sId), completedFastRevision,
+                       "A completed stock must not reload at an unrelated publication or group completion")
+        XCTAssertNotNil(ui.cachedOrderedTrades(for: fast))
         XCTAssertFalse(ui.hasRetainedPresentation(for: slow))
         XCTAssertFalse(ui.hasRetainedPresentation(for: unchanged))
         XCTAssertEqual(try Trade.last(in: context, for: slow)?.priceClose, 104)
