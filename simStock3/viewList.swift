@@ -651,6 +651,11 @@ struct viewList: View {
     }
 
     private func selectStockForPage(_ stockID: String) {
+#if DEBUG
+        if ForegroundPriceResponseFixtureData.isEnabled() {
+            NSLog("UI_PRICE_TAP id=%@ uptime=%.6f", stockID, ProcessInfo.processInfo.systemUptime)
+        }
+#endif
         navigation.selectStock(stockID)
     }
 

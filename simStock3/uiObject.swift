@@ -533,7 +533,7 @@ class uiObject: ObservableObject {
     @MainActor
     func updateStockCatalogIfNeeded(force: Bool = false) {
 #if DEBUG
-        if previewsHistorySettings { return }
+        if previewsHistorySettings || ForegroundPriceResponseFixtureData.isEnabled() { return }
 #endif
         guard !isReadOnlySnapshot, stockCatalogUpdateTask == nil else { return }
         if BackgroundCloseRuntime.shared.enabled, UIApplication.shared.applicationState != .active { return }

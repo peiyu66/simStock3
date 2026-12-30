@@ -1457,6 +1457,16 @@ nonisolated class StockCalculationCore {
                     || volumeStatisticsMigration || simulationMigration
             )
         }
+        func plan(for stock: Stock) -> RecalculationPlan {
+            RecalculationPlan(
+                technical: completedHistoryReplay || technicalHistoryRebuild || technicalMigration || technicalVersionMigration
+                    || volumeStatisticsMigration ? .all : stock.technicalDirtyFrom.map { .from($0) } ?? .none,
+                simulation: completedHistoryReplay || historyRebuild || technicalVersionMigration || simulationMigration
+                    ? .all : stock.simulationDirtyFrom.map { .from($0) } ?? .none,
+                resetDerivedSimulationState: completedHistoryReplay || technicalVersionMigration
+                    || simulationMigration || stock.simulationDirtyFrom != nil,
+                resumePendingTechnicalWork: true)
+        }
     }
 
     /// Count actual replay work after all official inputs have been collected.
@@ -3358,7 +3368,8 @@ actor IntradayReplayWorker {
                  asOf: Date, live: StockCalculationCore.LiveMarketContext?,
                  checked: ClosedRange<Date>?, listingExclusion: Bool,
                  lookup: MarketPricePathLookup, injectedLookup: Bool,
-                 scenarioIDs: [PersistentIdentifier]?, skipScenario: Bool) throws -> Prepared? {
+                 scenarioIDs: [PersistentIdentifier]?, skipScenario: Bool,
+                 ordinaryOnly: Bool = true) throws -> Prepared? {
         discard()
         let c = ModelContext(container)
         c.author = "simStock3.worker-replay"
@@ -3369,42 +3380,45 @@ actor IntradayReplayWorker {
         guard let stock = c.model(for: stockID) as? Stock,
               let quote = c.model(for: quoteID) as? Trade,
               quote.stock === stock,
-              twDateTime.isSameDay(quote.dateTime, asOf) else { return nil }
+              !ordinaryOnly || twDateTime.isSameDay(quote.dateTime, asOf) else { return nil }
         stock.workerExcludesPreListingMonths = listingExclusion
         let rows = try Trade.fetchCalculationWindow(in: c, for: stock)
         guard rows.last?.persistentModelID == quoteID,
               Set(rows.map(\.dateTime)).count == rows.count else { return nil }
+        stock.installCalculationWindow(from: rows)
         let needs = StockCalculationCore.RecalculationRequirements(stock: stock, trades: rows)
         let today = twDateTime.startOfDay(asOf)
-        guard !needs.historyRebuild, !needs.completedHistoryReplay,
-              !needs.technicalMigration, !needs.technicalVersionMigration,
-              !needs.volumeStatisticsMigration, !needs.simulationMigration,
-              stock.technicalDirtyFrom.map({ $0 >= today }) != false,
-              stock.simulationDirtyFrom.map({ $0 >= today }) != false,
-              stock.manualIntentValidationFrom.map({ $0 >= today }) != false else { return nil }
-        let technical = StockCalculationCore(workerContext: c, marketLookup: lookup,
+        guard !ordinaryOnly || (!needs.historyRebuild && !needs.completedHistoryReplay
+              && !needs.technicalMigration && !needs.technicalVersionMigration
+              && !needs.volumeStatisticsMigration && !needs.simulationMigration
+              && stock.technicalDirtyFrom.map({ $0 >= today }) != false
+              && stock.simulationDirtyFrom.map({ $0 >= today }) != false
+              && stock.manualIntentValidationFrom.map({ $0 >= today }) != false) else { return nil }
+        let workerLookup: MarketPricePathLookup
+        if !ordinaryOnly, !injectedLookup, let first = rows.first, let last = rows.last {
+            workerLookup = try MarketPricePathLookup(modelContext: c,
+                from: min(twDateTime.startOfDay(first.dateTime), live?.previousTradingDay ?? first.dateTime),
+                through: max(twDateTime.time1330(last.dateTime), live?.asOf ?? last.dateTime))
+        } else { workerLookup = lookup }
+        let technical = StockCalculationCore(workerContext: c, marketLookup: workerLookup,
                                              useSavedMarketSemantics: !injectedLookup)
         technical.liveMarketContext = live
         technical.checkedMarketSequence = checked
         let trace: RecalculationTrace
         if needs.isPending {
-            let plan = RecalculationPlan(
-                technical: stock.technicalDirtyFrom.map { .from($0) } ?? .none,
-                simulation: stock.simulationDirtyFrom.map { .from($0) } ?? .none,
-                resetDerivedSimulationState: stock.simulationDirtyFrom != nil,
-                resumePendingTechnicalWork: true)
+            let plan = needs.plan(for: stock)
             trace = try technical.recalculate(stock: stock, plan: plan, verifiedWindow: rows)
         } else { trace = RecalculationTrace() }
         try Task.checkCancellation()
         // Any unexpected historical replay stays on the established recovery
         // path; the worker context has not written even a pending marker.
-        guard (trace.technicalDates + trace.simulationDates).allSatisfy({
+        guard !ordinaryOnly || (trace.technicalDates + trace.simulationDates).allSatisfy({
             twDateTime.startOfDay($0) == today
         }) else { return nil }
         var executed = false
         var certified = false
         var evaluated = false
-        if live != nil, stock.technicalDirtyFrom == nil, stock.simulationDirtyFrom == nil,
+        if ordinaryOnly, live != nil, stock.technicalDirtyFrom == nil, stock.simulationDirtyFrom == nil,
            trace.simulationDependencyIssue == nil,
            technical.marketReadinessObservation(on: quote.dateTime)?.hasSimulationValues == true {
             if IntradayScenarioPolicy.permits(quote, asOf: asOf) {
@@ -3561,13 +3575,15 @@ actor IntradayReplayWorker {
     }
 
     private(set) var backgroundIntradayReplayCount = 0
+    private(set) var backgroundForegroundRecoveryCount = 0
     private(set) var ordinaryQuoteCheckpointCount = 0
 
     /// Returns nil only when the stock requires the existing non-ordinary
     /// recovery path. A failed save throws, so the saved dirty state is retried.
     func settleOrdinaryIntradayInBackground(_ stock: Stock, asOf: Date,
                       readSession: OfficialPriceReadSession, canUseLiveInputs: Bool,
-                      sourceCutoff: Date?) async throws -> Bool? {
+                      sourceCutoff: Date?, ordinaryOnly: Bool = true,
+                      refreshSourceProof: Bool = true) async throws -> Bool? {
 #if DEBUG
         guard !ProcessInfo.processInfo.arguments.contains(where: {
             $0.hasPrefix("--candidate-") || $0.hasPrefix("--internal-backtest")
@@ -3575,12 +3591,13 @@ actor IntradayReplayWorker {
         }) else { return nil }
 #endif
         guard PriceUpdateLease.isBusy(context), recalculationSave == nil,
-              stock.modelContext === context, stock.isListed,
-              stock.technicalStateVersion == Self.currentTechnicalStateVersion,
-              stock.simulationStateVersion == Self.currentSimulationStateVersion,
+              stock.modelContext === context,
               let latest = try Trade.last(in: context, for: stock),
-              twDateTime.isSameDay(latest.dateTime, asOf),
-              latest.dataSource.lowercased() == "yahoo" else { return nil }
+              !ordinaryOnly || (stock.isListed
+                && stock.technicalStateVersion == Self.currentTechnicalStateVersion
+                && stock.simulationStateVersion == Self.currentSimulationStateVersion
+                && twDateTime.isSameDay(latest.dateTime, asOf)
+                && latest.dataSource.lowercased() == "yahoo") else { return nil }
         let diagnosticStart = ProcessInfo.processInfo.systemUptime
         // The raw price and retry boundary were already saved by the quote
         // writer; a shared-market invalidation also needs a durable boundary.
@@ -3593,16 +3610,18 @@ actor IntradayReplayWorker {
         let stockID = stock.persistentModelID
         let quoteID = latest.persistentModelID
         let live = canUseLiveInputs ? liveMarketContext : nil
-        let permitsScenario = live != nil && IntradayScenarioPolicy.permits(latest, asOf: asOf)
+        let permitsScenario = ordinaryOnly && live != nil && IntradayScenarioPolicy.permits(latest, asOf: asOf)
         let skipScenario = permitsScenario && ledger.hasP10(stock, quote: latest)
         let scenarioIDs = permitsScenario && !skipScenario
             ? try ledger.scenarioRows(for: stock, quote: latest, asOf: asOf,
                                       loadedWindow: { readSession.cachedScenarioWindow(for: stock) })
                     .map(\.persistentModelID) : nil
-        let previous = try Trade.windowEndpoint(in: context, for: stock, ascending: false,
-            before: twDateTime.startOfDay(asOf))?.dateTime ?? asOf
-        core.prepareMarketPricePathLookup(from: min(previous, live?.previousTradingDay ?? previous),
-                                          through: asOf)
+        if ordinaryOnly {
+            let previous = try Trade.windowEndpoint(in: context, for: stock, ascending: false,
+                before: twDateTime.startOfDay(asOf))?.dateTime ?? asOf
+            core.prepareMarketPricePathLookup(from: min(previous, live?.previousTradingDay ?? previous),
+                                              through: asOf)
+        }
         let worker = IntradayReplayWorker(container: context.container)
 #if DEBUG
         print("WORKER_PREPARE_MAIN \(stock.sId) ms=\((ProcessInfo.processInfo.systemUptime-diagnosticStart)*1000)")
@@ -3611,7 +3630,22 @@ actor IntradayReplayWorker {
             live: live, checked: checkedMarketSequence,
             listingExclusion: ledger.listingProof(for: stock)?.hasEarlierOfficialPrice == false,
             lookup: core.marketPricePathLookup, injectedLookup: core.hasInjectedMarketLookup,
-            scenarioIDs: scenarioIDs, skipScenario: skipScenario) else { return nil }
+            scenarioIDs: scenarioIDs, skipScenario: skipScenario, ordinaryOnly: ordinaryOnly) else { return nil }
+        // Workers bypass the main-context scalar setter. Preserve previous
+        // visible results for every row they will commit, including a historic
+        // correction. Copy in bounded groups and keep the existing publication
+        // boundary; a worker commit itself is never a UI publication.
+        let dates = Array(Set(prepared.changedDates)).sorted()
+        if let retained = stock.retainedPresentation {
+            for offset in stride(from: 0, to: dates.count, by: 48) {
+                let chunk = Array(dates[offset..<min(dates.count, offset + 48)])
+                let rows = try Trade.fetch(in: context, for: stock, start: chunk.first!, end: chunk.last!)
+                let targets = Set(chunk)
+                for row in rows where targets.contains(row.dateTime) { retained.retain(row) }
+                if dates.count > 48 { await Task.yield() }
+                if Task.isCancelled { await worker.discard(); try Task.checkCancellation() }
+            }
+        }
         let afterPrepare = ProcessInfo.processInfo.systemUptime
         // Navigation is allowed while the worker runs, but write operations
         // stay locked. Journal/key verification also rejects superseded inputs.
@@ -3641,20 +3675,35 @@ actor IntradayReplayWorker {
                 changedRanges.append(date...date)
             }
         }
-        for range in changedRanges {
-            _ = try Trade.fetch(in: context, for: stock, start: range.lowerBound, end: range.upperBound)
+        if ordinaryOnly {
+            for range in changedRanges {
+                _ = try Trade.fetch(in: context, for: stock, start: range.lowerBound, end: range.upperBound)
+            }
+        } else {
+            for offset in stride(from: 0, to: dates.count, by: 48) {
+                let chunk = dates[offset..<min(dates.count, offset + 48)]
+                _ = try Trade.fetch(in: context, for: stock, start: chunk.first!, end: chunk.last!)
+                if dates.count > 48 { await Task.yield() }
+            }
         }
         let refreshedQuote = try Trade.last(in: context, for: stock)
         readSession.refreshChanges()
         try ledger.confirmListingEvidenceAfterJournalRefresh(for: stock)
-        ledger.rememberVerifiedSource(stock, latest: prepared.latestOfficial, window: prepared.window, through: sourceCutoff)
+        if ordinaryOnly && refreshSourceProof {
+            ledger.rememberVerifiedSource(stock, latest: prepared.latestOfficial, window: prepared.window, through: sourceCutoff)
+        }
         if prepared.completedWork { ledger.rememberCompletedWork(stock) }
         lastRecalculationTrace = prepared.trace
-        backgroundIntradayReplayCount += 1
+        if ordinaryOnly { backgroundIntradayReplayCount += 1 }
+        else { backgroundForegroundRecoveryCount += 1 }
         if prepared.scenarioExecuted { p10ExecutionCount += 1 }
         if prepared.scenarioCertified, let refreshedQuote { ledger.rememberP10(stock, quote: refreshedQuote) }
 #if DEBUG
         print("WORKER_MERGE_MAIN \(stock.sId) ms=\((ProcessInfo.processInfo.systemUptime-afterCommit)*1000) changedRows=\(prepared.changedDates.count)")
+        if ForegroundPriceResponseFixtureData.isEnabled() {
+            NSLog("UI_PRICE_WORKER id=%@ ordinary=%d changed=%d uptime=%.6f",
+                stock.sId, ordinaryOnly ? 1 : 0, prepared.changedDates.count, ProcessInfo.processInfo.systemUptime)
+        }
 #endif
         return prepared.scenarioEvaluated
     }
@@ -3818,6 +3867,7 @@ actor IntradayReplayWorker {
         updateMarket: Bool = true,
         asOf now: Date = twDateTime.now(),
         rawPricesOnly: Bool = false,
+        foregroundCheckpoint: Bool = false,
         calculateMarketTechnical: Bool = true,
         checksMarketHolidayFallback: Bool = true,
         permitsNextRequest: () -> Bool = { true },
@@ -3872,7 +3922,8 @@ actor IntradayReplayWorker {
                 }
                 let stock = stocks[response.index]
                 let result = applyYahooPrice(response, to: stock, asOf: now,
-                    allowsOrdinaryCheckpoint: rawPricesOnly && onStockQuoteSaved != nil && twDateTime.isInSession(now))
+                    allowsOrdinaryCheckpoint: rawPricesOnly && (foregroundCheckpoint
+                        || (onStockQuoteSaved != nil && twDateTime.isInSession(now))))
                 if let quoteDate = result.quoteDate { quoteDatesByIndex[response.index] = quoteDate }
                 if result.succeeded { summary.successfulStockIDs.insert(stock.sId) }
                 if result.updated { summary.updatedStocks += 1 }
@@ -3929,9 +3980,9 @@ actor IntradayReplayWorker {
 
     /// Single-stock callers share the same transport and serial persistence path.
     @MainActor
-    func fetchYahooPrice(_ stock: Stock, asOf now: Date) async -> YahooQuoteResult {
+    func fetchYahooPrice(_ stock: Stock, asOf now: Date, foregroundCheckpoint: Bool = false) async -> YahooQuoteResult {
         let response = await Self.requestYahooPrice(stockID: stock.sId, index: 0, session: priceSession)
-        return applyYahooPrice(response, to: stock, asOf: now)
+        return applyYahooPrice(response, to: stock, asOf: now, allowsOrdinaryCheckpoint: foregroundCheckpoint)
     }
 
     /// No suspension between validation and save: replies cannot interleave SwiftData writes.
@@ -4009,6 +4060,47 @@ actor IntradayReplayWorker {
                                    readSession: OfficialPriceReadSession? = nil) {
         runP10(stocks, asOf: asOf ?? liveMarketContext?.asOf ?? twDateTime.now(),
                readSession: readSession)
+    }
+
+    /// Called only at the original non-progressive P10 phase, after all
+    /// stocks' T/S settlement. Match runP10's whole-set gate and saved-key
+    /// reuse, but do expensive trial math on the existing worker executor.
+    func refreshForegroundPriceScenarios(_ stocks: [Stock], readSession: OfficialPriceReadSession) async {
+        let asOf = liveMarketContext?.asOf ?? twDateTime.now()
+        let eligible = stocks.filter { stock in
+            guard ((try? Trade.last(in: context, for: stock)).map {
+                IntradayScenarioPolicy.permits($0, asOf: asOf)
+            } == true) else {
+                if stock.p10Date != nil || stock.p10Action != nil { stock.p10Reset() }
+                return false
+            }
+            return true
+        }
+        if eligible.isEmpty { try? context.save(); return }
+        let pending = eligible.filter { hasPendingDataRecalculation(in: [$0]) }
+        guard pending.isEmpty else {
+            simLog.addLog("P10 暫停：\(pending.count) 檔尚未完成正式資料重算。")
+            requiredDataRuleMigrationRequest?(pending)
+            return
+        }
+        for stock in eligible {
+            if Task.isCancelled { break }
+            if let quote = try? Trade.last(in: context, for: stock) {
+                readSession.refreshChanges()
+                if readSession.ledger.hasP10(stock, quote: quote) { continue }
+            }
+            do {
+                if try await settleOrdinaryIntradayInBackground(stock, asOf: asOf, readSession: readSession,
+                    canUseLiveInputs: liveMarketContext != nil, sourceCutoff: nil,
+                    refreshSourceProof: false) == true { continue }
+            } catch {
+                if Task.isCancelled { break }
+                simLog.addLog("P10 背景保存失敗，保留重試：\(error)")
+            }
+            if Task.isCancelled { break }
+            runP10([stock], asOf: asOf, readSession: readSession)
+            await Task.yield()
+        }
     }
 
     /// A market tick changes today's votes even if this stock's quote did not move.
@@ -4400,6 +4492,7 @@ actor IntradayReplayWorker {
     @MainActor func recoverOrMigrateRecalculationState(
         for stock: Stock,
         readSession: OfficialPriceReadSession? = nil,
+        foregroundAsOf: Date? = nil,
         onProgress: ((String) -> Void)? = nil
     ) async throws -> UserActionRecalculationSummary {
         if readSession?.ledger.hasCompletedWork(stock) == true { return UserActionRecalculationSummary() }
@@ -4454,25 +4547,20 @@ actor IntradayReplayWorker {
             guard needs.isPending else { return UserActionRecalculationSummary() }
             let previousTechnicalVersion = stock.technicalStateVersion
             let previousSimulationVersion = stock.simulationStateVersion
-            let plan = RecalculationPlan(
-                technical: needs.completedHistoryReplay || needs.technicalHistoryRebuild || needs.technicalMigration || needs.technicalVersionMigration
-                    || needs.volumeStatisticsMigration
-                    ? .all
-                    : stock.technicalDirtyFrom.map { .from($0) } ?? .none,
-                simulation: needs.completedHistoryReplay || needs.historyRebuild || needs.technicalVersionMigration || needs.simulationMigration
-                    ? .all
-                    : stock.simulationDirtyFrom.map { .from($0) } ?? .none,
-                resetDerivedSimulationState: needs.completedHistoryReplay || needs.technicalVersionMigration
-                    || needs.simulationMigration
-                    || stock.simulationDirtyFrom != nil,
-                resumePendingTechnicalWork: true
-            )
+            let plan = needs.plan(for: stock)
             // Each actual T/S writer initializes only the range it can finish.
             // Pre-clearing the whole window would erase a missing-dependency
             // S tail, or persist cleared results after cancellation at the yield.
             let trace: RecalculationTrace
             do {
-                trace = try recalculate(stock: stock, plan: plan, verifiedWindow: current)
+                if let foregroundAsOf, let readSession,
+                   try await settleOrdinaryIntradayInBackground(stock, asOf: foregroundAsOf,
+                       readSession: readSession, canUseLiveInputs: liveMarketContext != nil,
+                       sourceCutoff: nil, ordinaryOnly: false) != nil {
+                    trace = lastRecalculationTrace
+                } else {
+                    trace = try recalculate(stock: stock, plan: plan, verifiedWindow: current)
+                }
             } catch {
                 if needs.historyRebuild {
                     // A failed save must not expose partially rebuilt results

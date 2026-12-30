@@ -783,7 +783,8 @@ class simObject {
             do {
                 (onRecalculationProgress ?? onProgress)?(operationProgress.message(for: .market,
                     "大盤 正在重算技術數值"))
-                try marketStore.rebuildPricePath()
+                if onStockPublished != nil { try await marketStore.rebuildPricePathInBackground() }
+                else { try marketStore.rebuildPricePath() }
                 reads.invalidateMarket(source: false)
                 marketSummary.requiresTechnicalRebuild = (try? reads.marketDays(
                     from: MarketDataStore.requiredStartMonth(for: allGroupedStocks) ?? .distantFuture))?.contains {
@@ -840,7 +841,8 @@ class simObject {
             tech.progressTWSE = progress.position(of: .stock(stock.sId)) ?? 0
             let neededDataRuleMigration = tech.hasPendingDataRuleMigration(in: [stock])
             do {
-                let actions = try await tech.recoverOrMigrateRecalculationState(for: stock, readSession: reads) { message in
+                let actions = try await tech.recoverOrMigrateRecalculationState(for: stock, readSession: reads,
+                    foregroundAsOf: onStockPublished != nil ? asOf : nil) { message in
                     (onRecalculationProgress ?? onProgress)?(progress.message(for: .stock(stock.sId),
                         "\(stock.sId) \(stock.sName) \(message)"))
                 }
@@ -979,7 +981,10 @@ class simObject {
         let readyIDs = Set(readyStocks.map(\.sId))
         summary.realtimeBlockedStockIDs.formUnion(targetStocks.filter { !readyIDs.contains($0.sId) }.map(\.sId))
         let remainingReadyStocks = readyStocks.filter { !progressiveHandledIDs.contains($0.sId) }
-        refreshScenarios(remainingReadyStocks)
+        if onStockPublished != nil && tech.liveMarketContext != nil && !remainingReadyStocks.isEmpty {
+            await tech.refreshForegroundPriceScenarios(remainingReadyStocks, readSession: reads)
+            recordProvisional(remainingReadyStocks)
+        } else { refreshScenarios(remainingReadyStocks) }
         if progressiveYahoo, !context.hasChanges, !Task.isCancelled {
             for stock in remainingReadyStocks where !recalculationFailedStockIDs.contains(stock.sId) {
                 onStockPublished?(stock)
@@ -1093,6 +1098,7 @@ class simObject {
             let start = ProcessInfo.processInfo.systemUptime
             let result = await tech.updateYahooPrices(stocks: plannedYahooStocks, updateMarket: false,
                 asOf: now, rawPricesOnly: true,
+                foregroundCheckpoint: onStockPublished != nil,
                 permitsNextRequest: {
                     recheckYahooTradingDay || (!wholeYahooBatch && !plannedAdded.isEmpty)
                         || (self.tech.yahooSchedulingIsForeground && (allowsPostCloseCatchUp || clock() < YahooBatchSchedule.automaticEnd(clock())))
@@ -1131,7 +1137,8 @@ class simObject {
                     let start = ProcessInfo.processInfo.systemUptime
                     onProgress?("\(stock.sId) \(stock.sName) Yahoo 查詢股價")
                     yahooSummary.requestedStocks = 1
-                    let result = await self.tech.fetchYahooPrice(stock, asOf: now)
+                    let result = await self.tech.fetchYahooPrice(stock, asOf: now,
+                        foregroundCheckpoint: onStockPublished != nil)
                     if result.succeeded { yahooSummary.successfulStockIDs.insert(stock.sId) }
                     if result.updated { yahooSummary.updatedStocks = 1 }
                     yahooSeconds += ProcessInfo.processInfo.systemUptime - start

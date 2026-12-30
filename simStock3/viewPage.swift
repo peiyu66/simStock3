@@ -71,12 +71,12 @@ struct viewPage: View {
         ui.visibleTrades(orderedTrades, for: stock)
     }
 
-    private var selectedTrade: Trade? {
+    private func selectedTrade(in trades: [Trade]) -> Trade? {
         if let selected = selectedTradeDate,
-           let trade = sortedTrades.first(where: { $0.date == selected }) {
+           let trade = trades.first(where: { $0.date == selected }) {
             return trade
         }
-        return sortedTrades.first
+        return trades.first
     }
 
     private func resolvedTradeDate(
@@ -137,6 +137,11 @@ struct viewPage: View {
             )
         }
         tradeListScrollRequest &+= 1
+#if DEBUG
+        if ForegroundPriceResponseFixtureData.isEnabled() {
+            NSLog("UI_PRICE_PAGE id=%@ rows=%d uptime=%.6f", stock.sId, trades.count, ProcessInfo.processInfo.systemUptime)
+        }
+#endif
     }
 
     private func setSelectedTrade(_ date: Date?) {
@@ -145,12 +150,13 @@ struct viewPage: View {
     }
 
     private func selectTrade(offset: Int) {
-        guard !sortedTrades.isEmpty else { return }
-        let currentIndex = selectedTrade.flatMap { selected in
-            sortedTrades.firstIndex(where: { $0.date == selected.date })
+        let trades = sortedTrades
+        guard !trades.isEmpty else { return }
+        let currentIndex = selectedTrade(in: trades).flatMap { selected in
+            trades.firstIndex(where: { $0.date == selected.date })
         } ?? 0
-        let nextIndex = min(max(currentIndex + offset, 0), sortedTrades.count - 1)
-        setSelectedTrade(sortedTrades[nextIndex].date)
+        let nextIndex = min(max(currentIndex + offset, 0), trades.count - 1)
+        setSelectedTrade(trades[nextIndex].date)
     }
 
     func pageViewTools(
@@ -180,6 +186,10 @@ struct viewPage: View {
     var body: some View {
         VStack(spacing: 0) {
             GeometryReader { geo in
+                // Compute one retained/visible projection for this render.
+                // The descendants receive the same ordered presentation.
+                let pageTrades = sortedTrades
+                let pageSelection = selectedTrade(in: pageTrades)
                 let pageColumn = isSplitDetail
                     || (hClass == .regular && geo.size.width > geo.size.height && geo.size.width >= 800)
                 let usesSpaciousTechnicalSidebar = geo.size.width >= 920
@@ -194,7 +204,7 @@ struct viewPage: View {
                 if showTechnical && !showsTechnicalSidebar {
                     let headerStatus = ui.pendingResultsMessage(for: stock)
                         ?? (stock.calculationWindow.hasSimulationDates ? nil : "尚無模擬日期")
-                    if let trade = selectedTrade {
+                    if let trade = pageSelection {
                         tradeTechnicalView(
                             stock: stock,
                             trade: trade,
@@ -218,7 +228,7 @@ struct viewPage: View {
                     HStack(spacing: 0) {
                         tradeListView(
                             stock: self.$stock,
-                            orderedTrades: sortedTrades,
+                            orderedTrades: pageTrades,
                             scrollRequest: tradeListScrollRequest,
                             prefix: self.$prefix,
                             filterIsOn: $filterIsOn,
@@ -231,7 +241,7 @@ struct viewPage: View {
                         )
                         if showsTechnicalSidebar {
                             Divider()
-                            if let trade = selectedTrade {
+                            if let trade = pageSelection {
                                 tradeTechnicalView(
                                     stock: stock,
                                     trade: trade,
@@ -357,27 +367,27 @@ struct tradeListView: View {
     @State private var isLatestTradeVisible = true
     @State private var hasMeasuredLatestTrade = false
 
-    private var sortedTrades: [Trade] {
-        ui.visibleTrades(orderedTrades, for: stock)
-    }
-
+    // viewPage already supplied the retained, filtered and ordered
+    // presentation; never project the complete history again per row.
     private var latestTradeDate: Date? {
-        sortedTrades.first?.date
+        orderedTrades.first?.date
     }
 
     private var displayedTrades: [Trade] {
+        guard filterIsOn else { return orderedTrades }
         let latestDate = latestTradeDate
-        let firstDate = sortedTrades.last?.date
-        return sortedTrades.filter {
-            self.filterIsOn == false
-                || $0.simInvestByUser != 0
+        let firstDate = orderedTrades.last?.date
+        let today = twDateTime.startOfDay()
+        let selected = selectedTradeDate
+        return orderedTrades.filter {
+            $0.simInvestByUser != 0
                 || $0.simReversed != ""
                 || $0.simQtySell > 0
                 || $0.simQtyBuy > 0
                 || $0.simRuleInvest != ""
                 || $0.date == firstDate
-                || $0.date == twDateTime.startOfDay()
-                || selectedTradeDate == $0.date
+                || $0.date == today
+                || selected == $0.date
                 || latestDate == $0.date
         }
     }
@@ -431,12 +441,14 @@ struct tradeListView: View {
                     }))
             //== 日交易明細列表 ==
                 GeometryReader { geo in
+                let rows = displayedTrades
+                let latestDate = latestTradeDate
                 ScrollViewReader { sv in
                     ZStack(alignment: .bottomTrailing) {
                         LazyVStack {
                             Divider()
 //                        List (stock.trades.filter{self.filterIsOn == false || $0.simInvestByUser != 0 || $0.simReversed != "" || $0.simQtySell > 0 || $0.simQtyBuy > 0 || $0.simRuleInvest != "" || $0.date == $0.stock.dateFirst || $0.date == twDateTime.startOfDay()}, id:\.self.date) { trade in
-                            List(displayedTrades, id: \.self.date) { trade in
+                            List(rows, id: \.self.date) { trade in
                                 tradeCell(
                                     stock: self.$stock,
                                     trade: trade,
@@ -458,7 +470,7 @@ struct tradeListView: View {
                                     EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 4)
                                 )
                                 .background {
-                                    if trade.date == latestTradeDate {
+                                    if trade.date == latestDate {
                                         GeometryReader { rowGeometry in
                                             Color.clear.preference(
                                                 key: LatestTradeFramePreferenceKey.self,
@@ -476,7 +488,7 @@ struct tradeListView: View {
                         }
                         .background(Color(.systemGroupedBackground))
 
-                        if latestTradeDate != nil && !isLatestTradeVisible {
+                        if latestDate != nil && !isLatestTradeVisible {
                             Button {
                                 scrollToLatest(sv)
                             } label: {

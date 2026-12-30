@@ -686,23 +686,100 @@ final class MarketDataStore {
         try saveTechnicalState()
         var completed = false
         defer { if !completed { for day in targets { day.technicalStateVersion = Self.pendingTechnicalStateVersion } } }
-        var prior: [BoundedMarketTechnicalContext.Point] = []
-        for day in days {
-            if pending.contains(day.dateTime), day.hasUsableRawValues {
-                var rolling = BoundedMarketTechnicalContext(priorPoints: prior)
-                if let value = rolling.update(day.boundedRawPoint) {
-                    day.applyBoundedTechnicalValue(value)
-                    day.technicalStateVersion = Self.technicalStateVersion
-                    lastTechnicalWriteDates.append(day.dateTime)
-                }
-            }
-            if day.isOfficial && day.hasUsableRawValues {
-                prior.append(day.boundedRawPoint)
-                if prior.count > 249 { prior.removeFirst(prior.count - 249) }
+        let inputs = days.map { day in
+            MarketReplayPoint(point: day.boundedRawPoint, usable: day.hasUsableRawValues,
+                official: day.isOfficial, pending: pending.contains(day.dateTime))
+        }
+        let values = try Self.marketReplayValues(inputs, checksCancellation: false)
+        for (day, value) in zip(days, values) {
+            if let value {
+                day.applyBoundedTechnicalValue(value)
+                day.technicalStateVersion = Self.technicalStateVersion
+                lastTechnicalWriteDates.append(day.dateTime)
             }
         }
         try saveTechnicalState()
         completed = true
+    }
+
+    /// The foreground pass keeps the original two durable checkpoints:
+    /// invalidate dependent S and save pending T, calculate from raw points,
+    /// then commit the completed T. Only Sendable values cross the executor.
+    func rebuildPricePathInBackground() async throws {
+        guard PriceUpdateLease.isBusy(context), technicalSave == nil else {
+            try rebuildPricePath()
+            return
+        }
+        let days = try MarketDay.fetchAll(in: context)
+        let pending = pendingTechnicalDates(in: days)
+        let targets = days.filter { pending.contains($0.dateTime) }
+        lastTechnicalWriteDates = []
+        guard !targets.isEmpty else { return }
+        advanceLookupEpoch()
+        defer { advanceLookupEpoch() }
+        for day in targets { day.technicalStateVersion = Self.pendingTechnicalStateVersion }
+        try RecalculationInvalidation.marketTechnical(writes: targets.map(\.dateTime), in: context)
+        try saveTechnicalState()
+        var completed = false
+        defer { if !completed { for day in targets { day.technicalStateVersion = Self.pendingTechnicalStateVersion } } }
+
+        let input = days.map { day in
+            MarketReplayPoint(point: day.boundedRawPoint, usable: day.hasUsableRawValues,
+                official: day.isOfficial, pending: pending.contains(day.dateTime))
+        }
+        let job = Task.detached(priority: .userInitiated) {
+            try Self.marketReplayValues(input)
+        }
+        let values = try await withTaskCancellationHandler {
+            try await job.value
+        } onCancel: { job.cancel() }
+        try Task.checkCancellation()
+        // UI may navigate while the price lease is held; no other writer may
+        // supersede the raw market sequence between calculation and commit.
+        let current = try MarketDay.fetchAll(in: context)
+        guard !context.hasChanges, current.count == input.count,
+              zip(current, input).allSatisfy({ day, point in
+                  day.boundedRawPoint == point.point && day.isOfficial == point.official
+                    && day.hasUsableRawValues == point.usable
+                    && (!point.pending || day.technicalStateVersion == Self.pendingTechnicalStateVersion)
+              }) else { throw CocoaError(.userCancelled) }
+        for (index, result) in values.enumerated() {
+            if let result {
+                let day = current[index]
+                day.applyBoundedTechnicalValue(result)
+                day.technicalStateVersion = Self.technicalStateVersion
+                lastTechnicalWriteDates.append(day.dateTime)
+            }
+            if index % 48 == 47 { await Task.yield() }
+        }
+        try saveTechnicalState()
+        completed = true
+    }
+
+    private struct MarketReplayPoint: Sendable {
+        let point: BoundedMarketTechnicalContext.Point
+        let usable: Bool
+        let official: Bool
+        let pending: Bool
+    }
+
+    private nonisolated static func marketReplayValues(_ inputs: [MarketReplayPoint],
+                                                        checksCancellation: Bool = true) throws -> [BoundedMarketTechnicalContext.Value?] {
+        var prior: [BoundedMarketTechnicalContext.Point] = []
+        var values: [BoundedMarketTechnicalContext.Value?] = []
+        values.reserveCapacity(inputs.count)
+        for input in inputs {
+            if checksCancellation { try Task.checkCancellation() }
+            if input.pending && input.usable {
+                var rolling = BoundedMarketTechnicalContext(priorPoints: prior)
+                values.append(rolling.update(input.point))
+            } else { values.append(nil) }
+            if input.official && input.usable {
+                prior.append(input.point)
+                if prior.count > 249 { prior.removeFirst(prior.count - 249) }
+            }
+        }
+        return values
     }
 
     struct InputPlan {

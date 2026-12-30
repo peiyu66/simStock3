@@ -105,6 +105,24 @@ final class MarketTechnicalCycleTests: XCTestCase {
         XCTAssertEqual(f.stock.simulationDirtyFrom, date(300))
     }
 
+    func testForegroundMarketReplayMatchesOriginalDatesAndAllValues() async throws {
+        let reference = try fixture()
+        let foreground = try fixture()
+        defer { withExtendedLifetime(reference.container) {}; withExtendedLifetime(foreground.container) {} }
+        let update = [record(300, delta: 200), record(400, delta: -31)]
+        _ = try reference.market.applyOfficialRecords(update)
+        _ = try foreground.market.applyOfficialRecords(update)
+        XCTAssertTrue(PriceUpdateLease.acquire(foreground.context))
+        defer { PriceUpdateLease.release(foreground.context) }
+        try reference.market.rebuildPricePath()
+        try await foreground.market.rebuildPricePathInBackground()
+        XCTAssertEqual(reference.market.lastTechnicalWriteDates, foreground.market.lastTechnicalWriteDates)
+        XCTAssertEqual(try rows(reference).map(values), try rows(foreground).map(values))
+        XCTAssertEqual(try rows(reference).map(\.technicalStateVersion), try rows(foreground).map(\.technicalStateVersion))
+        XCTAssertEqual(reference.stock.simulationDirtyFrom, foreground.stock.simulationDirtyFrom)
+        XCTAssertEqual(reference.stock.technicalDirtyFrom, foreground.stock.technicalDirtyFrom)
+    }
+
     func testSourceReplacementUsesOfficialRawSequenceWithoutReusingYahooState() async throws {
         let f = try fixture(count: 300)
         defer { withExtendedLifetime(f.container) {} }

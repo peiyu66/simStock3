@@ -122,11 +122,19 @@ struct simStock3App: App {
 #endif
     }
 
+    private static var isForegroundResponsePreview: Bool {
+#if DEBUG
+        ForegroundPriceResponseFixtureData.isEnabled()
+#else
+        false
+#endif
+    }
+
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([
             Stock.self, Trade.self, MarketDay.self
         ])
-        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: Self.isManualReplacementPreview || Self.isUnitTestHost || Self.isIconExplanationPreview || Self.isPendingHeaderPreview || Self.isLaunchScreenPreview)
+        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: Self.isManualReplacementPreview || Self.isUnitTestHost || Self.isIconExplanationPreview || Self.isPendingHeaderPreview || Self.isLaunchScreenPreview || Self.isForegroundResponsePreview)
 
         do {
             return try ModelContainer(for: schema, configurations: [modelConfiguration])
@@ -147,6 +155,8 @@ struct simStock3App: App {
 #if DEBUG
             if Self.isUnitTestHost {
                 Color.clear
+            } else if Self.isForegroundResponsePreview {
+                ForegroundPriceResponseFixture()
             } else if Self.isManualReplacementPreview {
                 ManualReplacementPreview()
             } else if Self.isLaunchScreenPreview {

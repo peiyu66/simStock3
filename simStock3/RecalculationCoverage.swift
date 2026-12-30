@@ -68,13 +68,12 @@ nonisolated enum RecalculationInvalidation {
     @MainActor static func marketTechnical(writes: [Date], in context: ModelContext) throws {
         guard !writes.isEmpty else { return }
         let earliest = writes.min()!
+        let writtenDays = Set(writes.map { twDateTime.startOfDay($0) })
         for stock in try Stock.fetchGrouped(in: context) {
-            // A single market-day write cannot affect an earlier stock row.
-            // Preserve the complete window's true simulation start, but do
-            // not materialize nine years of unchanged trades on a live tick.
-            let trades = writes.count == 1
-                ? try Trade.marketDependencyTail(in: context, for: stock, from: earliest)
-                : try Trade.fetchCalculationWindow(in: context, for: stock)
+            // No write can affect a stock row before the earliest changed
+            // market day. Preserve simulation start without rereading that
+            // untouched history, for a live tick or a historical range.
+            let trades = try Trade.marketDependencyTail(in: context, for: stock, from: earliest)
             guard let simulationStart = stock.effectiveSimulationStart else { continue }
             var from = RecalculationCoverage.dependentSimulationStart(
                 technicalDates: writes, tradeDates: trades.map(\.dateTime), simulationStart: simulationStart
@@ -84,7 +83,7 @@ nonisolated enum RecalculationInvalidation {
             if let borrowed = trades.first(where: {
                 !$0.isBeforeSimulationStart && $0.dateTime >= earliest
                     && $0.simMarketSourceDate.map { source in
-                        writes.contains { twDateTime.startOfDay($0) == twDateTime.startOfDay(source) }
+                        writtenDays.contains(twDateTime.startOfDay(source))
                     } == true
             }) {
                 from = min(from ?? borrowed.dateTime, borrowed.dateTime)

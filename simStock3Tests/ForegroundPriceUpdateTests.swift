@@ -138,6 +138,96 @@ final class ForegroundPriceUpdateTests: XCTestCase {
         return (container, simObject(modelContext: context, tradingCalendar: calendar, marketSession: session, marketRetryDelays: []), stock)
     }
 
+    func testForegroundHistoricalReplayUsesSharedPlanAndPreservesRetainedRows() async throws {
+        let now = date("2026/10/05 15:10"), session = session()
+        let (calendar, file) = try calendar(now: now, session: session)
+        defer { try? FileManager.default.removeItem(at: file); session.invalidateAndCancel() }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let (container, sim, stock) = try fixture(calendar: calendar, session: session,
+            storeURL: dir.appendingPathComponent("historical-replay.store"), denseHistory: true)
+        defer { sim.tech.invalidateTimer(); withExtendedLifetime(container) {} }
+        let context = container.mainContext
+        let rows = try Trade.fetchCalculationWindow(in: context, for: stock)
+        XCTAssertGreaterThan(rows.count, 2300)
+        let target = rows[rows.count - 20]
+        let oldPrice = target.priceClose
+        let oldKd = target.tKdJ
+        let retained = RetainedStockPresentation(stock: stock, trades: [rows.last!])
+        stock.retainedPresentation = retained
+        // Make a historical correction; existing durable dirty markers and
+        // retained display must survive worker commit until batch publication.
+        target.priceClose = oldPrice + 7
+        target.priceHigh = max(target.priceHigh, target.priceClose)
+        try sim.tech.persistDirtyState(for: stock, plan: .init(technical: .from(target.dateTime), simulation: .from(target.dateTime)))
+        try context.save()
+        let reads = OfficialPriceReadSession(context: context)
+        reads.refreshChanges()
+        XCTAssertTrue(PriceUpdateLease.acquire(context))
+        defer { PriceUpdateLease.release(context) }
+        let before = sim.tech.backgroundForegroundRecoveryCount
+        _ = try await sim.tech.recoverOrMigrateRecalculationState(for: stock, readSession: reads,
+            foregroundAsOf: now)
+        XCTAssertEqual(sim.tech.backgroundForegroundRecoveryCount, before + 1)
+        XCTAssertNil(stock.technicalDirtyFrom)
+        XCTAssertNil(stock.simulationDirtyFrom)
+        let dates = sim.tech.lastRecalculationTrace.technicalDates
+        XCTAssertTrue(dates.contains(target.dateTime))
+        let refreshed = try XCTUnwrap(Trade.fetch(in: context, for: stock, on: target.date))
+        XCTAssertEqual(refreshed.priceClose, oldPrice + 7)
+        let old = try XCTUnwrap(retained.presentedTrades([refreshed]).first { $0.date == target.date })
+        XCTAssertEqual(old.priceClose, oldPrice)
+        XCTAssertEqual(old.tKdJ, oldKd)
+        XCTAssertGreaterThan(retained.capturedRowCount, 1)
+        // The same plan, rerun in the established foreground context, must
+        // yield identical derived values; this checks more than disappearance
+        // of the pending markers, and keeps the old retained snapshot intact.
+        let actual = try Trade.fetchCalculationWindow(in: context, for: stock).map {
+            [$0.tKdJ, $0.tMa20, $0.tOsc, $0.simAmtBalance, $0.rollAmtProfit, $0.simQtyInventory]
+        }
+        stock.retainedPresentation = nil
+        _ = try sim.tech.recalculate(stock: stock, plan: .init(technical: .all, simulation: .all))
+        let control = try Trade.fetchCalculationWindow(in: context, for: stock).map {
+            [$0.tKdJ, $0.tMa20, $0.tOsc, $0.simAmtBalance, $0.rollAmtProfit, $0.simQtyInventory]
+        }
+        XCTAssertEqual(actual, control)
+    }
+
+    // Explicit preparation only. The XCUITest uses this dedicated synthetic
+    // database in a fresh copy, not the normal store or actual holdings.
+    func testPrepareIsolatedForegroundUIResponseSeed() throws {
+        guard ProcessInfo.processInfo.environment["SIMSTOCK_PREPARE_UI_RESPONSE"] == "1" else {
+            throw XCTSkip("Explicit isolated fixture preparation only")
+        }
+        let dir = ForegroundPriceResponseFixtureData.directory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let seed = ForegroundPriceResponseFixtureData.seed
+        precondition(!FileManager.default.fileExists(atPath: seed.path))
+        let urlSession = session()
+        let (calendar, file) = try calendar(now: ForegroundPriceResponseFixtureData.clock, session: urlSession)
+        defer { try? FileManager.default.removeItem(at: file); urlSession.invalidateAndCancel() }
+        let (container, _, first) = try fixture(calendar: calendar, session: urlSession, storeURL: seed, denseHistory: true)
+        let context = container.mainContext
+        first.sName = "丙測試"
+        let originals = try Trade.fetch(in: context, for: first, ascending: true)
+        for (id,name) in [("FAST","甲測試"),("SAME","乙測試")] {
+            let stock = Stock(sId: id, sName: name, group: "A", dateFirst: first.dateFirst, dateStart: first.dateStart)
+            context.insert(stock); stock.twseHistoryCoverage = first.twseHistoryCoverage
+            stock.technicalStateVersion = first.technicalStateVersion
+            stock.simulationStateVersion = first.simulationStateVersion
+            for row in originals {
+                let trade = Trade(stock: stock, dateTime: row.dateTime)
+                trade.priceOpen = 100; trade.priceHigh = 101; trade.priceLow = 99; trade.priceClose = 100; trade.dataSource = "TWSE"
+                context.insert(trade)
+            }
+            try context.save()
+            _ = try Technical(modelContext: context).recalculate(stock: stock, plan: .init(technical: .all, simulation: .all))
+        }
+        try context.save()
+        XCTAssertEqual(try Stock.fetchGrouped(in: context).count, 3)
+        print("UI_PRICE_SEED rows=\(originals.count) path=\(seed.path)")
+    }
+
     func testKnownWeekendCompleteInputsUseOneReadPerSourceAndNoNetworkOrLookupRebuild() async throws {
         let now = date("2026/10/04 10:00"), session = session()
         UpdateURLProtocol.configure([:])
