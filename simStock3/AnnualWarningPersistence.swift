@@ -3,7 +3,7 @@ import SwiftData
 
 /// One schema field, scoped to this warning. Changing its ingredients changes
 /// the versioned payload and S replay code, not the SwiftData column layout.
-enum AnnualWarningPersistence {
+nonisolated enum AnnualWarningPersistence {
     static let formatVersion = 6
 
     struct Configuration: Codable, Equatable {
@@ -112,7 +112,6 @@ enum AnnualWarningPersistence {
         return state
     }
 
-    @MainActor
     static func seed(before date: Date, stock: Stock, context: ModelContext) throws -> TrueAnnualReturnWarning {
         let stockID = stock.persistentModelID
         let maximumClose = Double.greatestFiniteMagnitude

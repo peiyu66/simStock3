@@ -34,11 +34,16 @@ final class OfficialPriceReadSession {
         // A pass can span source writes. Mark its journal boundary stale on
         // save, then consume that journal once before the next cached read.
         // This also covers another context writing to the same container.
+        let observedContainer = context.container
         saveSubscription = NotificationCenter.default.publisher(for: ModelContext.didSave)
             .sink { [weak self] notification in
-                guard let self, let changed = notification.object as? ModelContext,
-                      changed.container === self.context.container else { return }
-                self.journalNeedsRefresh = true
+                guard let changed = notification.object as? ModelContext,
+                      changed.container === observedContainer else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { self?.journalNeedsRefresh = true }
+                } else {
+                    Task { @MainActor [weak self] in self?.journalNeedsRefresh = true }
+                }
             }
     }
 

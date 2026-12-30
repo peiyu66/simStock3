@@ -1,7 +1,7 @@
 import Foundation
 
 /// One market-history pass; Yahoo seeds from yesterday and never reuses today's trial.
-struct MarketKDRollingContext {
+nonisolated struct MarketKDRollingContext {
     struct Value {
         let k: Double
         let d: Double

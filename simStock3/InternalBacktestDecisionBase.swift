@@ -4,7 +4,7 @@ import SQLite3
 #if DEBUG
 @MainActor
 enum InternalBacktestDecisionRecorder {
-    enum Phase: Int, Codable, CaseIterable {
+    nonisolated enum Phase: Int, Codable, CaseIterable, Sendable {
         case grade = 0
         case hBuy = 1
         case lBuy = 2
@@ -22,7 +22,7 @@ enum InternalBacktestDecisionRecorder {
         }
     }
 
-    struct Vote: Codable, Equatable {
+    nonisolated struct Vote: Codable, Equatable, Sendable {
         let ruleID: String
         let contribution: Double
     }
@@ -30,7 +30,7 @@ enum InternalBacktestDecisionRecorder {
     /// P6a stores only normalized technical inputs for L-buy boundary events.
     /// Simulation state remains in `decision_events`; this value is shared by
     /// stock/date so overlapping fixed windows do not duplicate technical data.
-    struct TechnicalObservation: Equatable {
+    nonisolated struct TechnicalObservation: Equatable, Sendable {
         let closeChangePercent: Double
         let highDiff: Double
         let lowDiff: Double
@@ -77,7 +77,7 @@ enum InternalBacktestDecisionRecorder {
     /// FT1 research-only state captured before the day's Grade/H/L/S/A decisions.
     /// The EMA is updated only after the entire simulation day has completed, so
     /// these values never contain the current day's resulting state.
-    struct StrategyFitObservation: Equatable {
+    nonisolated struct StrategyFitObservation: Equatable, Sendable {
         let fitLevel: Double
         let fitFast: Double?
         let fitSlow: Double?
@@ -151,7 +151,7 @@ enum InternalBacktestDecisionRecorder {
         }
     }
 
-    struct PendingEvent {
+    nonisolated struct PendingEvent: Sendable {
         let windowStart: String
         let windowEnd: String
         let stockID: String

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Inclusive 250 market sessions. Seed only completed prior sessions for intraday trials.
-struct MarketHighDistanceRollingContext {
+nonisolated struct MarketHighDistanceRollingContext {
     private var highs: [Double]
     init(priorHighs: [Double] = []) { highs = Array(priorHighs.suffix(249)) }
     mutating func update(high: Double, close: Double) -> Double {

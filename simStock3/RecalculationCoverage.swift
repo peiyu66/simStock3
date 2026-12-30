@@ -4,11 +4,10 @@ import SwiftData
 /// The dates below are writes, never the history read to seed a rolling context.
 /// Stock S reads today's and the preceding stock row's T. Once affected, its
 /// accounting, Grade and warnings must replay through the remaining period.
-struct RecalculationCoverage: Equatable {
+nonisolated struct RecalculationCoverage: Equatable {
     let technicalDates: [Date]
     let simulationDates: [Date]
 
-    @MainActor
     static func dependentSimulationStart(
         technicalDates: [Date], tradeDates: [Date], simulationStart: Date
     ) -> Date? {
@@ -33,7 +32,7 @@ struct RecalculationCoverage: Equatable {
     }
 }
 
-extension SimulationRecalculationScope {
+nonisolated extension SimulationRecalculationScope {
     func including(_ date: Date?) -> Self {
         guard let date else { return self }
         switch self {
@@ -47,8 +46,7 @@ extension SimulationRecalculationScope {
 /// Shared invalidation for both stock and market technical writers. Persistence
 /// belongs to the surrounding write transaction, so prices and pending S cannot
 /// be committed independently. No comparison of old/new technical values occurs.
-@MainActor
-enum RecalculationInvalidation {
+nonisolated enum RecalculationInvalidation {
     static func manualInput(_ stock: Stock, from date: Date) {
         stock.manualIntentValidationFrom = min(stock.manualIntentValidationFrom ?? date, date)
         simulation(stock, from: date)
@@ -67,11 +65,16 @@ enum RecalculationInvalidation {
         ))
     }
 
-    static func marketTechnical(writes: [Date], in context: ModelContext) throws {
+    @MainActor static func marketTechnical(writes: [Date], in context: ModelContext) throws {
         guard !writes.isEmpty else { return }
         let earliest = writes.min()!
         for stock in try Stock.fetchGrouped(in: context) {
-            let trades = try Trade.fetchCalculationWindow(in: context, for: stock)
+            // A single market-day write cannot affect an earlier stock row.
+            // Preserve the complete window's true simulation start, but do
+            // not materialize nine years of unchanged trades on a live tick.
+            let trades = writes.count == 1
+                ? try Trade.marketDependencyTail(in: context, for: stock, from: earliest)
+                : try Trade.fetchCalculationWindow(in: context, for: stock)
             guard let simulationStart = stock.effectiveSimulationStart else { continue }
             var from = RecalculationCoverage.dependentSimulationStart(
                 technicalDates: writes, tradeDates: trades.map(\.dateTime), simulationStart: simulationStart

@@ -274,13 +274,15 @@ class simObject {
     }
         
     private func needsForwardUpdate(for stock: Stock, through completedDay: Date?,
-                                    readSession: OfficialPriceReadSession? = nil) -> Bool {
+                                    readSession: OfficialPriceReadSession? = nil, endpointOnly: Bool = false) -> Bool {
         guard let completedDay else { return false }
         if let proof = readSession?.ledger.proof(for: stock) {
             return proof.latestOfficial.map { twDateTime.startOfDay($0) < completedDay } ?? true
         }
         let latest: Trade?
-        if let readSession {
+        if endpointOnly {
+            latest = try? Trade.latestUsableOfficial(in: context, for: stock)
+        } else if let readSession {
             latest = (try? readSession.stockTrades(stock))?.last { $0.hasUsableOfficialPrice }
         } else {
             latest = try? Trade.fetch(in: context, for: stock, start: stock.dateRequestStart, TWSE: true, ascending: false)
@@ -517,7 +519,7 @@ class simObject {
                 latestOfficialTrade(for: stock)?.dateTime ?? expectedCompletedTradingDay ?? asOf).count
         }
 
-        func stockInputsReady(for stock: Stock) -> Bool {
+        func stockInputsReady(for stock: Stock, endpointOnly: Bool = false) -> Bool {
             guard !Task.isCancelled, let expected = expectedCompletedTradingDay,
                   (reads.ledger.proof(for: stock)?.window ?? stock.calculationWindow).hasSimulationDates else { return false }
             // Today's unpublished official close must not block a provisional
@@ -525,7 +527,7 @@ class simObject {
             // Keep each source's own expected boundary. Resolving the market
             // to an older available date must not excuse a failed stock check.
             let requiredDay = tech.liveMarketContext != nil ? min(expected, previousTradingDay ?? expected) : expected
-            return !needsForwardUpdate(for: stock, through: requiredDay, readSession: reads)
+            return !needsForwardUpdate(for: stock, through: requiredDay, readSession: reads, endpointOnly: endpointOnly)
                 || reads.ledger.hasCheckedStockSequence(stock, through: requiredDay, asOf: clock())
         }
 
@@ -868,15 +870,19 @@ class simObject {
             return tech.marketReadinessObservation(on: last.dateTime)?.hasSimulationValues == true
         }
 
-        func refreshScenarios(_ stocks: [Stock]) {
-            guard tech.liveMarketContext != nil, !stocks.isEmpty else { return }
-            tech.refreshLivePriceScenarios(stocks, readSession: reads)
+        func recordProvisional(_ stocks: [Stock]) {
             for stock in stocks {
                 if let latest = try? Trade.last(in: context, for: stock), latest.simMarketIsProvisional {
                     summary.provisionalStockIDs.insert(stock.sId)
                     if latest.isUsingPreviousMarketInput { summary.previousMarketStockIDs.insert(stock.sId) }
                 }
             }
+        }
+
+        func refreshScenarios(_ stocks: [Stock]) {
+            guard tech.liveMarketContext != nil, !stocks.isEmpty else { return }
+            tech.refreshLivePriceScenarios(stocks, readSession: reads)
+            recordProvisional(stocks)
         }
 
         // Only the ordinary foreground mode reaches this hook, after every
@@ -901,15 +907,37 @@ class simObject {
                 guard canPublishProgressively, !Task.isCancelled,
                       !progressiveHandledIDs.contains(stock.sId) else { return }
                 reads.refreshChanges()
-                let canUseLiveInputs = liveMarketInputsReady && stockInputsReady(for: stock)
+                let canUseLiveInputs = liveMarketInputsReady && stockInputsReady(for: stock, endpointOnly: true)
                 markMarketDependency(stock)
-                if !self.tech.stocksRequiringRecalculation(in: [stock], readSession: reads).isEmpty {
-                    await settleRecalculation(stock, canUseLiveInputs: canUseLiveInputs, progress: progress)
+                var workerScenarios: Bool? = nil
+                do {
+                    (onRecalculationProgress ?? onProgress)?(progress.message(for: .stock(stock.sId),
+                        "\(stock.sId) \(stock.sName) 正在重算"))
+                    workerScenarios = try await self.tech.settleOrdinaryIntradayInBackground(
+                        stock, asOf: asOf, readSession: reads, canUseLiveInputs: canUseLiveInputs,
+                        sourceCutoff: expectedCompletedTradingDay)
+                    if workerScenarios != nil {
+                        let trace = self.tech.lastRecalculationTrace
+                        summary.userActions.merge(trace.userActions)
+                        if !trace.technicalDates.isEmpty || !trace.simulationDates.isEmpty {
+                            summary.calculatedStockIDs.insert(stock.sId)
+                        }
+                        if !stock.calculationWindow.hasSimulationDates {
+                            summary.technicalOnlyStockIDs.insert(stock.sId)
+                        }
+                    } else if !self.tech.stocksRequiringRecalculation(in: [stock], readSession: reads).isEmpty {
+                        await settleRecalculation(stock, canUseLiveInputs: canUseLiveInputs, progress: progress)
+                    }
+                } catch {
+                    self.tech.errorTWSE += 1
+                    recalculationFailedStockIDs.insert(stock.sId)
+                    simLog.addLog("\(stock.sId) 背景重算失敗，保留待算：\(error)")
                 }
                 guard !Task.isCancelled else { return }
                 progressiveHandledIDs.insert(stock.sId)
                 if !recalculationFailedStockIDs.contains(stock.sId), stockReady(stock) {
-                    refreshScenarios([stock])
+                    if workerScenarios == true { recordProvisional([stock]) }
+                    else { refreshScenarios([stock]) }
                     if !self.context.hasChanges { onStockPublished?(stock) }
                 }
                 // Let SwiftUI present the completed stock while other HTTP

@@ -1,7 +1,7 @@
 import Foundation
 
 /// L-P10 eligibility; the existing rolling recovery bonus remains a separate gate.
-enum RecoveryLowBuyRule {
+nonisolated enum RecoveryLowBuyRule {
     static func applies(grade: Trade.Grade, inventory: Double, pricePhase: PricePathPhase,
                         marketHigh: Double?, marketHighMax9: Double?) -> Bool {
         if grade == .weak || grade == .fine { return true }

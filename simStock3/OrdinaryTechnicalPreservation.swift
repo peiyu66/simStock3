@@ -2,8 +2,7 @@ import Foundation
 
 /// The pre-T3 preservation boundary, inclusive. This is a maturity contract,
 /// not a claim that all recursive ordinary indicators have finite memory.
-@MainActor
-enum OrdinaryTechnicalPreservation {
+nonisolated enum OrdinaryTechnicalPreservation {
     static func eligibleVolume(_ trade: Trade) -> Bool {
         trade.dataSource == "TWSE" && trade.volumeClose.isFinite && trade.volumeClose >= 0
     }

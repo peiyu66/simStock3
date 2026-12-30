@@ -1,6 +1,6 @@
 import Foundation
 
-extension MarketPricePathLookup.Observation {
+nonisolated extension MarketPricePathLookup.Observation {
     /// Computed partial windows are distinct from absent values. A phase still
     /// in warmup cannot stand in for "not an early peak" in ungated rules.
     var hasSimulationValues: Bool {
@@ -15,7 +15,7 @@ extension MarketPricePathLookup.Observation {
     }
 }
 
-enum SimulationDependencyIssue: Equatable {
+nonisolated enum SimulationDependencyIssue: Equatable, Sendable {
     case technicalPending
     case stockOfficialPriceMissing
     case marketMissing
@@ -33,7 +33,7 @@ enum SimulationDependencyIssue: Equatable {
     }
 }
 
-extension Technical {
+nonisolated extension StockCalculationCore {
     /// Shared by persisted S replay and P10 before either can mutate a Trade.
     /// No rule votes are evaluated here; established source/maturity gates keep
     /// their meanings, including S64's explicit live previous-session fallback.

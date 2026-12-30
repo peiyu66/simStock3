@@ -204,7 +204,15 @@ public class simLog {
     private static let lock = NSLock()
     private static var storedDiagnosticEvents: [DiagnosticEvent] = loadDiagnosticEvents()
     
-    static func addLog(_ text:String) {
+    nonisolated static func addLog(_ text: String) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { appendLog(text) }
+        } else {
+            Task { @MainActor in appendLog(text) }
+        }
+    }
+
+    @MainActor private static func appendLog(_ text:String) {
         if text.count > 0 {
             NSLog(text)
             lock.lock()

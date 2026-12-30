@@ -2,7 +2,7 @@ import Foundation
 import SwiftData
 
 /// 技術值重播期間共用的滾動前態；目前保存價格路徑所需的有限歷史與區段摘要。
-struct TechnicalRollingContext: Sendable {
+nonisolated struct TechnicalRollingContext: Sendable {
     private var pricePath = BoundedPricePathContext()
 
     static func seeded(before index: Int, in trades: [Trade]) -> Self {
@@ -18,7 +18,6 @@ struct TechnicalRollingContext: Sendable {
         )
     }
 
-    @MainActor
     static func seeded(
         before date: Date,
         for stock: Stock,
@@ -50,7 +49,7 @@ struct TechnicalRollingContext: Sendable {
 }
 
 /// 模擬重播期間共用的滾動前態，只保存已通過檢驗且正式規則需要的摘要。
-struct SimulationRollingContext: Sendable {
+nonisolated struct SimulationRollingContext: Sendable {
     enum WorseningBoundary: Sendable {
         case warning
         case confirmed
@@ -112,7 +111,6 @@ struct SimulationRollingContext: Sendable {
     }
 
     /// 單日更新只查一次最近有效自動結案，不受技術值 251 筆視窗限制。
-    @MainActor
     static func seeded(
         before date: Date,
         for stock: Stock,
@@ -260,7 +258,7 @@ struct SimulationRollingContext: Sendable {
 }
 
 /// 一次股票重播共用的滾動狀態；值型別複製可隔離 P10 與盤中假設分支。
-struct ReplayRollingContext: Sendable {
+nonisolated struct ReplayRollingContext: Sendable {
     var technical = TechnicalRollingContext()
     var simulation: SimulationRollingContext
 
@@ -271,7 +269,6 @@ struct ReplayRollingContext: Sendable {
         )
     }
 
-    @MainActor
     static func seeded(
         before date: Date,
         for stock: Stock,

@@ -5,7 +5,7 @@ import SwiftData
 /// Transient, per-stock input notification. Reading a date summary must not
 /// materialize every retained Trade merely to subscribe to future corrections.
 @Observable
-final class TradeInputChanges {
+nonisolated final class TradeInputChanges {
     private(set) var revision = 0
     func changed() { revision &+= 1 }
 }
@@ -13,7 +13,7 @@ final class TradeInputChanges {
 // Static dispatch through PersistentModel preserves SwiftData's public setter
 // implementation. Do not write backingData directly or call the concrete
 // overload again (which would recurse).
-private enum PersistentValueWriter {
+private nonisolated enum PersistentValueWriter {
     static func set<Model: PersistentModel, Value: Encodable>(
         _ model: Model, key: KeyPath<Model, Value>, value: Value
     ) {
@@ -32,7 +32,7 @@ extension Trade {
     /// and a custom withMutation method are not called by those accessors.
     /// Keep this overload covered by real SwiftData setter/save/reopen tests.
     func setValue<Value: Encodable>(forKey key: KeyPath<Trade, Value>, to value: Value) {
-        if modelContext != nil, let retained = stock.retainedPresentation {
+        if modelContext?.author != "simStock3.worker-replay", modelContext != nil, let retained = stock.retainedPresentation {
             MainActor.assumeIsolated { retained.retain(self) }
         }
         PersistentValueWriter.set(self, key: key, value: value)
@@ -41,7 +41,7 @@ extension Trade {
             // Materialized rows have a context and an initialized relationship.
             if rawInputTrackingReady || modelContext != nil {
                 stock.invalidateCalculationWindow()
-                if let context = modelContext {
+                if let context = modelContext, context.author != "simStock3.worker-replay" {
                     MainActor.assumeIsolated {
                         UpdateWorkLedger.shared(in: context).invalidateListingEvidence(for: stock)
                     }
@@ -56,7 +56,7 @@ extension Trade {
         if key == \Trade.stock {
             previous?.invalidateCalculationWindow()
             (value as? Stock)?.invalidateCalculationWindow()
-            if let context = modelContext {
+            if let context = modelContext, context.author != "simStock3.worker-replay" {
                 MainActor.assumeIsolated {
                     let ledger = UpdateWorkLedger.shared(in: context)
                     if let previous { ledger.invalidateListingEvidence(for: previous) }

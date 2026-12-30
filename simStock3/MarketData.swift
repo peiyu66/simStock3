@@ -3,7 +3,7 @@ import SwiftData
 
 /// 加權指數的日資料；Yahoo 當日暫時行情最後由 TWSE 正式日資料取代。
 @Model
-final class MarketDay {
+nonisolated final class MarketDay {
     @Attribute(.unique) var dateTime: Date
     var dataSource: String
     var quoteTime: Date? = nil
@@ -123,7 +123,6 @@ final class MarketDay {
         pricePathDaysSinceExtreme = state.daysSinceExtreme
     }
 
-    @MainActor
     static func fetchAll(in context: ModelContext) throws -> [MarketDay] {
         try context.fetch(
             FetchDescriptor<MarketDay>(
@@ -134,7 +133,6 @@ final class MarketDay {
 
     /// Inclusive date bounds for consumers of already-persisted market values.
     /// Raw technical reconstruction has its own 249-official-point dependency.
-    @MainActor
     static func fetch(in context: ModelContext, from start: Date, through end: Date = .distantFuture) throws -> [MarketDay] {
         try context.fetch(FetchDescriptor<MarketDay>(
             predicate: #Predicate { $0.dateTime >= start && $0.dateTime <= end },
@@ -144,7 +142,6 @@ final class MarketDay {
     /// The bounded market formula uses at most 249 valid official raw points
     /// preceding its target. Apply validity before limit so bad/Yahoo rows do
     /// not crowd out required predecessors.
-    @MainActor
     static func fetchOfficialRawPredecessors(before cutoff: Date, in context: ModelContext,
                                              limit: Int = 249) throws -> [MarketDay] {
         let maximum = Double.greatestFiniteMagnitude
@@ -177,7 +174,6 @@ final class MarketDay {
 
     /// Same-day UI comparison. Like S55 strategy lookup, missing data stays
     /// missing instead of falling back to a different market day.
-    @MainActor
     static func fetchSameDay(
         as date: Date,
         in context: ModelContext
@@ -193,7 +189,7 @@ final class MarketDay {
 
 /// Research input, separate from strategy votes and the same-day UI lookup.
 /// Build from the complete, frozen market history before slicing stock windows.
-struct MarketIndexExtremaLookup: Sendable {
+nonisolated struct MarketIndexExtremaLookup: Sendable {
     struct Observation: Codable, Equatable, Sendable {
         let date: Date
         let indexClose: Double
@@ -204,7 +200,6 @@ struct MarketIndexExtremaLookup: Sendable {
 
     let observations: [Observation]
 
-    @MainActor
     init(modelContext: ModelContext) throws {
         let days = try MarketDay.fetchAll(in: modelContext).filter(\.isOfficial)
         guard days.allSatisfy(\.hasCurrentTechnicalValues) else {
@@ -238,7 +233,7 @@ struct MarketIndexExtremaLookup: Sendable {
     }
 }
 
-struct MarketPricePathLookup: Equatable, Sendable {
+nonisolated struct MarketPricePathLookup: Equatable, Sendable {
     struct Observation: Equatable, Sendable {
         let date: Date
         let isOfficial: Bool
@@ -287,7 +282,6 @@ struct MarketPricePathLookup: Equatable, Sendable {
         self.observations = observations.sorted { $0.date < $1.date }
     }
 
-    @MainActor
     init(modelContext: ModelContext, from start: Date = .distantPast,
          through end: Date = .distantFuture) throws {
         self.init(observations: try MarketDay.fetch(in: modelContext, from: start, through: end).filter(\.hasCurrentTechnicalValues).map {
@@ -373,7 +367,7 @@ struct MarketPricePathLookup: Equatable, Sendable {
     var lastDate: Date? { observations.last?.date }
 }
 
-enum MarketHigh9BuyRule {
+nonisolated enum MarketHigh9BuyRule {
     static func suppressesVote(market: MarketPricePathLookup.Observation?, grade: Trade.Grade,
                                decisionPhase: StrategyFitTrendPhase) -> Bool {
         guard grade >= .fine, decisionPhase != .neutral,
@@ -384,7 +378,7 @@ enum MarketHigh9BuyRule {
     }
 }
 
-enum MarketPricePathSellRule {
+nonisolated enum MarketPricePathSellRule {
     static let ruleID = "S-P08"
 
     static func contribution(
@@ -401,7 +395,7 @@ enum MarketPricePathSellRule {
 }
 
 /// S-N01a/b 已扣分時不再加票；三個分支合計最多扣一分。
-enum MarketLow9SellRule {
+nonisolated enum MarketLow9SellRule {
     static let ruleID = "S-N01c"
 
     static func contribution(originalMatched: Bool, market: MarketPricePathLookup.Observation?,
@@ -420,7 +414,7 @@ final class MarketDataStore {
     // Negative current version means an exact, already expanded pending row.
     // Zero/other versions remain unknown work and get conservative coverage.
     nonisolated static let pendingTechnicalStateVersion = -technicalStateVersion
-    static let earliestSupportedMonth = twDateTime.startOfMonth(
+    nonisolated static let earliestSupportedMonth = twDateTime.startOfMonth(
         twDateTime.dateFromString("2010/01/01")!
     )
 
@@ -585,7 +579,7 @@ final class MarketDataStore {
         self.retryDelays = retryDelays
     }
 
-    static func requiredStartMonth(for stocks: [Stock]) -> Date? {
+    nonisolated static func requiredStartMonth(for stocks: [Stock]) -> Date? {
         stocks
             .filter { !$0.group.isEmpty }
             .map(\.requiredTWSEHistoryStartMonth)

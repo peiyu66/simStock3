@@ -1,13 +1,13 @@
 import Foundation
 
-enum StrategyFitTrendClassification: Equatable {
+nonisolated enum StrategyFitTrendClassification: Equatable {
     case unavailable
     case stable
     case improving
     case worsening
 }
 
-enum StrategyFitTrendDisplayClassification: Equatable {
+nonisolated enum StrategyFitTrendDisplayClassification: Equatable {
     case unavailable
     case stable
     case improvingWarning
@@ -16,7 +16,7 @@ enum StrategyFitTrendDisplayClassification: Equatable {
     case worseningConfirmed
 }
 
-enum StrategyFitTrendPhase: Int, Equatable {
+nonisolated enum StrategyFitTrendPhase: Int, Equatable {
     case unavailable = 0
     case neutral = 1
     case improvingWarning = 2
@@ -80,17 +80,17 @@ enum StrategyFitTrendPhase: Int, Equatable {
     }
 }
 
-struct StrategyFitTrendPhaseState: Equatable {
+nonisolated struct StrategyFitTrendPhaseState: Equatable {
     let phase: StrategyFitTrendPhase
     let extreme: Double?
 }
 
-enum StrategyFitTrendConfirmedMaturity: Equatable {
+nonisolated enum StrategyFitTrendConfirmedMaturity: Equatable {
     case early
     case late
 }
 
-struct StrategyFitTrendClassifier {
+nonisolated struct StrategyFitTrendClassifier {
     static let displayThreshold = 0.611888
     static let displayThresholdVersion = "FT3-Q75-v1"
     static let minimumObservationCount = 125
@@ -114,7 +114,7 @@ struct StrategyFitTrendClassifier {
     }
 }
 
-struct StrategyFitTrendPhaseUpdater {
+nonisolated struct StrategyFitTrendPhaseUpdater {
     static let warningThreshold = 0.3
     static let warningThresholdVersion = "PW1-ABCD-v1"
     // S33：確認趨勢自本段谷底／高點反向超過 0.3，才切換為反彈／回落段。
@@ -242,7 +242,7 @@ struct StrategyFitTrendPhaseUpdater {
     }
 }
 
-struct StrategyFitState: Equatable {
+nonisolated struct StrategyFitState: Equatable {
     static let fastPeriod = 20
     static let slowPeriod = 125
 
@@ -326,7 +326,7 @@ struct StrategyFitState: Equatable {
     }
 }
 
-struct StrategyFitTrendPreview: Equatable {
+nonisolated struct StrategyFitTrendPreview: Equatable {
     let phase: StrategyFitTrendPhase
     let phaseExtreme: Double?
     let observationCount: Int
@@ -431,7 +431,7 @@ extension Trade {
     }
 }
 
-extension Technical {
+nonisolated extension StockCalculationCore {
     func previewStrategyFitTrend(
         _ trades: [Trade],
         index: Int

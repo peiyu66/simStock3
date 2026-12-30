@@ -2,7 +2,7 @@ import Foundation
 
 /// Market v5. Carries only S-E01's population-Z windows and EMA continuation state.
 /// Each intraday trial is seeded from completed prior sessions, never another trial.
-struct MarketSellDelayRollingContext {
+nonisolated struct MarketSellDelayRollingContext {
     struct Value: Equatable {
         let highDiffZ250: Double
         let oscZ125: Double

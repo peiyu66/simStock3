@@ -1,6 +1,6 @@
 import Foundation
 
-enum SellDelayF01Rule {
+nonisolated enum SellDelayF01Rule {
     static func matches(marketHighZ125: Double, oscMax9: Double,
                         stockOscDelta: Double, marketOscDelta: Double,
                         mature: Bool) -> Bool {

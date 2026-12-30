@@ -1,7 +1,7 @@
 import Foundation
 
 /// Presentation-only history; persisted after simulation, never a trading input.
-struct TrueAnnualReturnWarning: Sendable {
+nonisolated struct TrueAnnualReturnWarning: Sendable {
     enum Status: String, Codable, Sendable {
         case unavailable, normal, caution, recovering, released
     }

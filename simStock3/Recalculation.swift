@@ -1,24 +1,24 @@
 import Foundation
 
-enum TechnicalRecalculationScope: Equatable {
+nonisolated enum TechnicalRecalculationScope: Equatable {
     case none
     case from(Date)
     case backfill(from: Date)
     case all
 }
 
-enum SimulationRecalculationScope: Equatable {
+nonisolated enum SimulationRecalculationScope: Equatable {
     case none
     case from(Date)
     case all
 }
 
-enum SimulationResetPolicy: Equatable {
+nonisolated enum SimulationResetPolicy: Equatable {
     case preserveUserActions
     case clearUserActions
 }
 
-struct RecalculationPlan: Equatable {
+nonisolated struct RecalculationPlan: Equatable {
     var technical: TechnicalRecalculationScope
     var simulation: SimulationRecalculationScope
     var resetPolicy: SimulationResetPolicy = .preserveUserActions
@@ -34,7 +34,7 @@ struct RecalculationPlan: Equatable {
     static let none = RecalculationPlan(technical: .none, simulation: .none)
 }
 
-struct TradeChangeSet: Equatable {
+nonisolated struct TradeChangeSet: Equatable {
     var previousFirstDate: Date?
     var previousLastDate: Date?
     var insertedDates: Set<Date> = []
@@ -93,7 +93,7 @@ struct TradeChangeSet: Equatable {
     }
 }
 
-struct RecalculationTrace: Equatable {
+nonisolated struct RecalculationTrace: Equatable, Sendable {
     var ordinaryTechnicalDates: [Date] = []
     var pricePathDates: [Date] = []
     var ordinaryStatisticWrites: [Date: Set<OrdinaryTechnicalStatistic>] = [:]
@@ -104,19 +104,19 @@ struct RecalculationTrace: Equatable {
     var userActions = UserActionRecalculationSummary()
 }
 
-enum UserActionResolution: Equatable {
+nonisolated enum UserActionResolution: Equatable {
     case none
     case retained
     case clearedRedundant
     case clearedInvalid
 }
 
-struct UserActionValidation: Equatable {
+nonisolated struct UserActionValidation: Equatable {
     var reversal: UserActionResolution = .none
     var manualInvestment: UserActionResolution = .none
 }
 
-struct UserActionRecalculationSummary: Equatable {
+nonisolated struct UserActionRecalculationSummary: Equatable, Sendable {
     var retained = 0
     var clearedRedundant = 0
     var clearedInvalid = 0

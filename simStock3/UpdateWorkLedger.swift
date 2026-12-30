@@ -418,14 +418,23 @@ final class UpdateWorkLedger {
     }
     func rememberSource(_ stock: Stock, trades: [Trade], through cutoff: Date?) {
         guard isReliable, context?.hasChanges == false else { return }
-        let latest = trades.last(where: \.hasUsableOfficialPrice)?.dateTime
+        rememberVerifiedSource(stock, latest: trades.last(where: \.hasUsableOfficialPrice)?.dateTime,
+            window: stock.calculationWindow, through: cutoff)
+    }
+
+    /// The worker has already validated the complete saved calculation window.
+    /// Install the same value evidence after its atomic commit, not a second
+    /// main-actor fetch of all retained Trade instances.
+    func rememberVerifiedSource(_ stock: Stock, latest: Date?, window: CalculationWindow, through cutoff: Date?) {
+        guard isReliable, context?.hasChanges == false,
+              window.configuredStart == stock.dateStart else { return }
         let complete = cutoff.flatMap { date in
             latest.map { twDateTime.startOfDay($0) >= twDateTime.startOfDay(date) } == true
                 && stock.unconfirmedHistoryMonths(through: latest ?? date).isEmpty
                 ? twDateTime.startOfDay(date) : nil
         }
         record.stocks[stock.sId] = StockProof(sourceKey: sourceKey(stock), latestOfficial: latest,
-            completeThrough: complete, window: stock.calculationWindow, workKey: nil)
+            completeThrough: complete, window: window, workKey: nil)
     }
     func rememberCompletedWork(_ stock: Stock) {
         guard isReliable, context?.hasChanges == false, record.stocks[stock.sId] != nil else { return }

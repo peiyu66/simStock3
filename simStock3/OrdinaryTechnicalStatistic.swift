@@ -3,7 +3,7 @@ import Foundation
 /// Finite statistics of already stored observations. Replaying these fields
 /// never reseeds K/D, EMA/OSC, MA, or trend-day continuation beyond the ordinary
 /// maturity boundary. That separate preservation contract remains unchanged.
-enum OrdinaryTechnicalStatistic: String, CaseIterable, Codable {
+nonisolated enum OrdinaryTechnicalStatistic: String, CaseIterable, Codable, Sendable {
     case tMa20DiffMax9
     case tMa20DiffMin9
     case tMa60DiffMax9
@@ -53,7 +53,7 @@ enum OrdinaryTechnicalStatistic: String, CaseIterable, Codable {
         let derivedInput: Bool
     }
 
-    @MainActor var definition: Definition {
+    var definition: Definition {
         switch self {
         case .tMa20DiffMax9: return .init(input: \.tMa20Diff, output: \.tMa20DiffMax9, count: 9, operation: .maximum, volume: false, derivedInput: true)
         case .tMa20DiffMin9: return .init(input: \.tMa20Diff, output: \.tMa20DiffMin9, count: 9, operation: .minimum, volume: false, derivedInput: true)
@@ -96,13 +96,13 @@ enum OrdinaryTechnicalStatistic: String, CaseIterable, Codable {
         }
     }
 
-    @MainActor static var priceFields: Set<Self> { Set(allCases.filter { !$0.definition.volume }) }
-    @MainActor static var volumeFields: Set<Self> { Set(allCases.filter { $0.definition.volume }) }
-    @MainActor static var derivedFields: Set<Self> { Set(allCases.filter { $0.definition.derivedInput }) }
+    static var priceFields: Set<Self> { Set(allCases.filter { !$0.definition.volume }) }
+    static var volumeFields: Set<Self> { Set(allCases.filter { $0.definition.volume }) }
+    static var derivedFields: Set<Self> { Set(allCases.filter { $0.definition.derivedInput }) }
 
     /// Same input order, population variance, zero-variance rule, and endpoint
     /// initialization as tUpdateOrdinary/vUpdate. Only selected outputs are set.
-    @MainActor static func update(_ fields: Set<Self>, trades: [Trade], index: Int) {
+    static func update(_ fields: Set<Self>, trades: [Trade], index: Int) {
         guard !fields.isEmpty else { return }
         let target = trades[index]
         let volume = fields.contains { $0.definition.volume }
@@ -140,7 +140,7 @@ enum OrdinaryTechnicalStatistic: String, CaseIterable, Codable {
     /// Expand actual ordinary writes, not reads and not previous expansions.
     /// Qualified volume observations have their own ordinal sequence; Yahoo
     /// carries the preceding qualified statistics without advancing a window.
-    @MainActor static func dependentWrites(ordinary: [Date], trades: [Trade]) -> [Self: [Date]] {
+    static func dependentWrites(ordinary: [Date], trades: [Trade]) -> [Self: [Date]] {
         let written = Set(ordinary.map { twDateTime.startOfDay($0) })
         guard !written.isEmpty else { return [:] }
         var result: [Self: [Date]] = [:]

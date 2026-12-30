@@ -1,7 +1,7 @@
 import Foundation
 
 /// Inclusive trading-day bounds, stable when Yahoo replaces a quote's clock time.
-struct TechnicalWriteInterval: Codable, Equatable {
+nonisolated struct TechnicalWriteInterval: Codable, Equatable {
     var first: Date
     var last: Date
 
@@ -19,7 +19,7 @@ struct TechnicalWriteInterval: Codable, Equatable {
 /// The minimum durable description of an already planned T request. A single
 /// dirty start cannot distinguish a mature-preserving backfill from a correction,
 /// or retain a gap between pending backfill work and a later append.
-struct TechnicalReplayWork: Codable, Equatable {
+nonisolated struct TechnicalReplayWork: Codable, Equatable {
     static let formatVersion = 2
     var formatVersion = Self.formatVersion
     var targetTechnicalVersion: Int
@@ -73,7 +73,7 @@ struct TechnicalReplayWork: Codable, Equatable {
         return result
     }
 
-    @MainActor func includingStatisticDependencies(trades: [Trade]) -> Self {
+    func includingStatisticDependencies(trades: [Trade]) -> Self {
         var result = self
         result.formatVersion = Self.formatVersion
         let dates = trades.map(\.dateTime)

@@ -10,7 +10,7 @@ import Foundation
 import SwiftData
 import Combine
 
-enum YahooValueParser {
+nonisolated enum YahooValueParser {
     static func labeledValue(_ label: String, inHTML html: String) -> String? {
         let escapedLabel = NSRegularExpression.escapedPattern(for: label)
         let pattern = ">\(escapedLabel)</span><span[^>]*>([^<]+)"
@@ -64,7 +64,7 @@ nonisolated private struct YahooStockHTTPResult: Sendable {
     let failure: String?
 }
 
-class Technical {
+nonisolated class StockCalculationCore {
 #if DEBUG
     private static let internalBacktestArguments = ProcessInfo.processInfo.arguments
     private static let internalBacktestGWS01 =
@@ -685,7 +685,7 @@ class Technical {
     // existing stores must replay technical values and downstream simulation.
     // T4 separates ordinary mature-preservation from bounded-250 price paths,
     // and rebuilds only the configured visible window. Candidate until P5/E1/P6.
-    private static let currentTechnicalStateVersion = 4
+    fileprivate static let currentTechnicalStateVersion = 4
     // Version 11 adopts S-T01c at four agreeing sell signals instead of five.
     // Existing live stores rerun the full simulation with the S10 replay
     // semantics, retaining effective reversals and manual investments.
@@ -760,7 +760,7 @@ class Technical {
     // S65 makes the visible first-price anniversary, T-to-S coverage and
     // partial-input completion contract persistent. Market v7 / S-E01 125+125
     // still use the old thresholds for isolated P5 diagnostics, not release.
-    private static let currentSimulationStateVersion = 65
+    fileprivate static let currentSimulationStateVersion = 65
     static var technicalRuleVersion: String {
         "T\(currentTechnicalStateVersion)"
     }
@@ -770,107 +770,40 @@ class Technical {
     static var dataRuleVersion: String {
         "\(technicalRuleVersion)/\(simulationRuleVersion)"
     }
-    var yahooBatchSchedule = YahooBatchSchedule()
-    private var yahooBatchScheduleFile: URL?
-    func saveYahooBatchSchedule() {
-        guard let file = yahooBatchScheduleFile else { return }
-        do { try JSONEncoder().encode(yahooBatchSchedule).write(to: file, options: .atomic) }
-        catch { simLog.addLog("Yahoo 同批計時保存失敗：\(error.localizedDescription)") }
-    }
-    var yahooSchedulingIsForeground = true
-    private var timer:Timer?
-    var automaticYahooUpdateRequest: (([Stock]) -> Void)?
-    var requiredDataRuleMigrationRequest: (([Stock]) -> Void)?
-    private var isOffDay:Bool = false
-    private var timeTradesUpdated:Date = defaults.timeTradesUpdated
-    private(set) var timeLastTrade:Date = Date.distantPast
-    private let requestInterval:TimeInterval = 120
-    private var nextInterval:TimeInterval? = nil
-    private let tradingCalendar: TWSETradingCalendar
-    private let priceSession: URLSession
-    private(set) var officialPriceRevision = 0
+    fileprivate let context: ModelContext
+    fileprivate var marketPricePathLookup: MarketPricePathLookup
+    fileprivate let hasInjectedMarketLookup: Bool
+    private var workerUsesSavedMarket = false
     private(set) var marketLookupReloadCount = 0
     var marketLookupObservationCount: Int { marketPricePathLookup.observations.count }
-    private var marketLookupNeedsReload = false
+    fileprivate var marketLookupNeedsReload = false
     private var marketLookupEpoch: UInt64 = 0
     private var marketLookupRange: ClosedRange<Date>?
-    private var marketSaveSubscription: AnyCancellable?
-    private var calendarRequestPending = false
-    
-    private let context: ModelContext
-    private var marketPricePathLookup: MarketPricePathLookup
+    fileprivate var stockCount = 0
+    fileprivate var stockProgress = 0
 
-    private var marketTimeInterval:TimeInterval {
-        let now = twDateTime.now()
-        let intervalTill0900 = twDateTime.time0900(now).timeIntervalSince(now)
-        if intervalTill0900 > requestInterval {
-            return intervalTill0900
-        }
-        return requestInterval
-    }
-    
-    private var isMarketingTime:Bool {
-        let now = twDateTime.now()
-        return (twDateTime.inMarketingTime(timeLastTrade, forToday: true, asOf: now)
-            || (twDateTime.inMarketingTime(timeTradesUpdated, forToday: true, asOf: now)
-                && twDateTime.inMarketingTime(now, delay: 2, forToday: true, asOf: now))) && !isOffDay
-    }
-    
-    private var realtime:Bool {
-        let now = twDateTime.now()
-        return isMarketingTime || (timeTradesUpdated > twDateTime.time1330(twDateTime.yesterday(now), delayMinutes: 3)
-            && timeTradesUpdated < twDateTime.time1330(now, delayMinutes: 2) && !isOffDay)
-    }
-    
-    enum simAction: Equatable {
-        case realtime       //下載了盤中價
-        case newTrades      //下載了最近的歷史價
-        case allTrades      //下載從頭開始的歷史價，根據cnyes的下載範圍切換到此，也包含simResetAll的工作
-        case tUpdateAll     //重算技術數值，也包含simResetAll的工作
-        // RETIRED: Legacy live-store test action. Internal Backtest now creates
-        // explicit RecalculationPlan values for isolated database copies.
-        // case simTesting
-        case simUpdateAll   //更新模擬，不清除反轉和加碼
-        case simUpdateFrom(Date) //從最早受影響日重播並重新驗證人工操作
-        case simResetAll    //相容舊入口；現改為保留並重新驗證人工操作
-        case TWSE
+    @MainActor init(mainContext: ModelContext, marketLookup: MarketPricePathLookup?) {
+        context = mainContext
+        hasInjectedMarketLookup = marketLookup != nil
+        marketPricePathLookup = marketLookup ?? MarketPricePathLookup()
+        marketLookupEpoch = MarketDataStore.lookupEpoch(in: mainContext)
     }
 
-    private let hasInjectedMarketLookup: Bool
+#if DEBUG
+    private func researchOnMain<R: Sendable>(fallback: @autoclosure () -> R, _ operation: @MainActor () -> R) -> R {
+        if context.author == "simStock3.worker-replay" { return fallback() }
+        return MainActor.assumeIsolated { operation() }
+    }
+#endif
 
-    init(
-        modelContext: ModelContext,
-        marketPricePathLookup: MarketPricePathLookup? = nil,
-        tradingCalendar: TWSETradingCalendar = .shared,
-        priceSession: URLSession = .shared
-    ) {
-        self.context = modelContext
-        self.tradingCalendar = tradingCalendar
-        self.priceSession = priceSession
-        self.hasInjectedMarketLookup = marketPricePathLookup != nil
-        // A homepage only needs its same-day MarketDay query. Do not materialize
-        // the entire market history just to construct the application model.
-        self.marketPricePathLookup = marketPricePathLookup ?? MarketPricePathLookup()
-        self.marketLookupEpoch = MarketDataStore.lookupEpoch(in: modelContext)
-        self.yahooBatchScheduleFile = modelContext.container.configurations.first.flatMap {
-            $0.isStoredInMemoryOnly ? nil : $0.url.appendingPathExtension("yahoo-batch-v1.json")
-        }
-        if let file = yahooBatchScheduleFile, let data = try? Data(contentsOf: file),
-           let saved = try? JSONDecoder().decode(YahooBatchSchedule.self, from: data) {
-            self.yahooBatchSchedule = saved
-        }
-        // Raw import/cleanup can save MarketDay without using this Technical
-        // instance. Observe only market writes in the same container: ordinary
-        // stock replay saves must not repeatedly reload the shared market.
-        self.marketSaveSubscription = NotificationCenter.default
-            .publisher(for: ModelContext.willSave)
-            .sink { [weak self] notification in
-                guard let self, let changed = notification.object as? ModelContext,
-                      changed.container === self.context.container,
-                      Self.hasPendingMarketChanges(in: changed) else { return }
-                self.marketLookupNeedsReload = true
-            }
-//        timeTradesUpdated = defaults.timeTradesUpdated
+    // Feasibility-only context: no timer, observers, scheduling receipts or
+    // persistent writes. The surrounding worker owns its own context.
+    init(workerContext: ModelContext, marketLookup: MarketPricePathLookup, useSavedMarketSemantics: Bool = false) {
+        self.context = workerContext
+        self.hasInjectedMarketLookup = true
+        self.marketPricePathLookup = marketLookup
+        self.recalculationSave = {}
+        self.workerUsesSavedMarket = useSavedMarketSemantics
     }
 
     @MainActor
@@ -895,20 +828,22 @@ class Technical {
     func prepareMarketPricePathLookup(from start: Date, through end: Date,
                                      checkPendingChanges: Bool = false) {
         guard !hasInjectedMarketLookup else { return }
-        let lower = twDateTime.startOfDay(start)
-        let upper = twDateTime.time1330(end)
-        guard lower <= upper else { return }
-        let changed = marketLookupNeedsReload
-            || marketLookupEpoch != MarketDataStore.lookupEpoch(in: context)
-            || (checkPendingChanges && Self.hasPendingMarketChanges(in: context))
-        if let range = marketLookupRange, !changed,
-           range.lowerBound <= lower, range.upperBound >= upper { return }
-        // Grow only for consumers in this pass; a market revision starts a new
-        // requested range instead of reloading unrelated former stock windows.
-        if let range = marketLookupRange, !changed {
-            marketLookupRange = min(range.lowerBound, lower)...max(range.upperBound, upper)
-        } else { marketLookupRange = lower...upper }
-        reloadMarketPricePathLookup()
+        MainActor.assumeIsolated {
+            let lower = twDateTime.startOfDay(start)
+            let upper = twDateTime.time1330(end)
+            guard lower <= upper else { return }
+            let changed = marketLookupNeedsReload
+                || marketLookupEpoch != MarketDataStore.lookupEpoch(in: context)
+                || (checkPendingChanges && Self.hasPendingMarketChanges(in: context))
+            if let range = marketLookupRange, !changed,
+               range.lowerBound <= lower, range.upperBound >= upper { return }
+            // Grow only for consumers in this pass; a market revision starts a new
+            // requested range instead of reloading unrelated former stock windows.
+            if let range = marketLookupRange, !changed {
+                marketLookupRange = min(range.lowerBound, lower)...max(range.upperBound, upper)
+            } else { marketLookupRange = lower...upper }
+            reloadMarketPricePathLookup()
+        }
     }
 
     func invalidateMarketPricePathLookup() {
@@ -916,7 +851,7 @@ class Technical {
         checkedMarketObservations.removeAll()
     }
 
-    private static func hasPendingMarketChanges(in context: ModelContext) -> Bool {
+    fileprivate static func hasPendingMarketChanges(in context: ModelContext) -> Bool {
         context.insertedModelsArray.contains { $0 is MarketDay }
             || context.changedModelsArray.contains { $0 is MarketDay }
             || context.deletedModelsArray.contains { $0 is MarketDay }
@@ -931,251 +866,7 @@ class Technical {
         }
     }
 
-    @discardableResult
-    @MainActor func refreshTradingCalendar(for date: Date = twDateTime.now()) async -> TWSEMarketDayDecision {
-        let decision = await tradingCalendar.decision(for: date)
-        let yahooPaused = await tradingCalendar.isYahooPaused(asOf: date)
-        isOffDay = decision.status == .closed || yahooPaused
-        if decision.refreshed {
-            simLog.addLog("TWSE 休市日曆已更新並保存。")
-        } else if let error = decision.refreshError {
-            simLog.addLog("TWSE 休市日曆更新失敗，交易日仍待確認：\(error)")
-        }
-        if decision.status == .unknown {
-            simLog.addLog("TWSE 休市日曆已過期或年度不足；正式資料日期仍待確認，保留補查與重算閘門。")
-        }
-        return decision
-    }
-
-    func needsTradingCalendarRefreshWait(for date: Date) async -> Bool {
-        await tradingCalendar.needsRefreshWait(for: date)
-    }
-
-    func provisionalTradingCalendar(for date: Date) async -> TWSETradingCalendarSnapshot? {
-        await tradingCalendar.provisionalSnapshot(for: date)
-    }
-
-    func latestCompletedTWSETradingDay(asOf date: Date = twDateTime.now()) async -> Date? {
-        await tradingCalendar.latestCompletedTradingDay(asOf: date)
-    }
-
-    func isYahooPaused(asOf now: Date) async -> Bool {
-        await tradingCalendar.isYahooPaused(asOf: now)
-    }
-
-    @MainActor
-    func recheckYahooTradingDay() async {
-        do { try await tradingCalendar.clearYahooPause() }
-        catch { simLog.addLog("Yahoo 休市備援清除失敗：\(error.localizedDescription)") }
-    }
-
-    @MainActor
-    func finishYahooTradingDayCheck(_ summary: inout YahooUpdateSummary,
-                                   expectedStocks: Int, asOf now: Date) async {
-        let previous = await latestCompletedTWSETradingDay(asOf: twDateTime.startOfDay(now))
-        guard let pause = YahooTradingDayFallback.evaluate(asOf: now,
-            expectedStockCount: expectedStocks, stockQuoteDates: summary.quoteDates,
-            marketQuoteDate: summary.previousMarketQuoteDate,
-            previousTradingDay: previous, interrupted: Task.isCancelled) else { return }
-        do {
-            try await tradingCalendar.setYahooPause(pause)
-            summary.pausedForDay = true
-            isOffDay = true
-            invalidateTimer()
-            simLog.addLog("Yahoo 休市備援：整輪個股及大盤仍為前日行情，今日暫停自動查價；手動更新可重新確認。")
-        } catch {
-            simLog.addLog("Yahoo 休市備援保存失敗，未停用後續查價：\(error.localizedDescription)")
-        }
-    }
-
-    @MainActor
-    func updateYahooPrices(
-        stocks: [Stock],
-        updateMarket: Bool = true,
-        asOf now: Date = twDateTime.now(),
-        rawPricesOnly: Bool = false,
-        calculateMarketTechnical: Bool = true,
-        checksMarketHolidayFallback: Bool = true,
-        permitsNextRequest: () -> Bool = { true },
-        onProgress: ((String) -> Void)? = nil,
-        onStockQuoteSaved: ((Stock) async -> Void)? = nil
-    ) async -> YahooUpdateSummary {
-        // Raw source stages share the daily pipeline's scheduling lifecycle.
-        if !rawPricesOnly { invalidateTimer() }
-        var summary = YahooUpdateSummary()
-        if !rawPricesOnly {
-            let grouped = (try? Stock.fetchGrouped(in: context)) ?? stocks
-            let pending = grouped.filter { hasPendingDataRecalculation(in: [$0]) }
-            guard pending.isEmpty else {
-                requiredDataRuleMigrationRequest?(pending)
-                return summary
-            }
-        }
-        if checksMarketHolidayFallback, await isYahooPaused(asOf: now) {
-            summary.pausedForDay = true
-            return summary
-        }
-        let originalLiveContext = liveMarketContext
-        if !rawPricesOnly, liveMarketContext == nil,
-           let previous = await latestCompletedTWSETradingDay(asOf: twDateTime.startOfDay(now)) {
-            liveMarketContext = .init(asOf: now, previousTradingDay: previous)
-        }
-        defer { liveMarketContext = originalLiveContext }
-        let progress = OperationProgress(subjects: stocks.map { .stock($0.sId) } + (updateMarket ? [.market] : []))
-        var quoteDatesByIndex: [Int: Date] = [:]
-        let session = priceSession
-        await withTaskGroup(of: YahooStockHTTPResult.self) { group in
-            var nextIndex = 0
-            // Admission and all persistence stay on MainActor. A completed request
-            // frees a slot immediately; a slow earlier stock cannot hold the queue.
-            @MainActor func enqueueNext() -> Bool {
-                guard nextIndex < stocks.count, !Task.isCancelled, permitsNextRequest() else { return false }
-                let index = nextIndex
-                let stockID = stocks[index].sId
-                nextIndex += 1
-                summary.requestedStocks += 1
-                onProgress?(progress.message(for: .stock(stockID), "\(stockID) \(stocks[index].sName) 查詢 Yahoo"))
-                group.addTask {
-                    await Self.requestYahooPrice(stockID: stockID, index: index, session: session)
-                }
-                return true
-            }
-            for _ in 0..<3 { if !enqueueNext() { break } }
-            while let response = await group.next() {
-                guard !Task.isCancelled else {
-                    group.cancelAll()
-                    break
-                }
-                let stock = stocks[response.index]
-                let result = applyYahooPrice(response, to: stock, asOf: now)
-                if let quoteDate = result.quoteDate { quoteDatesByIndex[response.index] = quoteDate }
-                if result.succeeded { summary.successfulStockIDs.insert(stock.sId) }
-                if result.updated { summary.updatedStocks += 1 }
-                _ = enqueueNext()
-                // Refill the HTTP slot before processing the saved stock. Network
-                // requests remain parallel; all persistence/replay stays serial on MainActor.
-                if let onStockQuoteSaved, !Task.isCancelled { await onStockQuoteSaved(stock) }
-            }
-        }
-        // Keep the observable summary in input order, independently of HTTP completion order.
-        summary.quoteDates = quoteDatesByIndex.keys.sorted().compactMap { quoteDatesByIndex[$0] }
-        if updateMarket && !Task.isCancelled && permitsNextRequest() {
-            onProgress?(progress.message(for: .market, "大盤 查詢 Yahoo 當日指數"))
-            do {
-                summary.marketUpdated = try await MarketDataStore(modelContext: context, session: priceSession)
-                    .updateYahooQuote(asOf: now, calculateTechnical: calculateMarketTechnical)
-                summary.marketCalculationDeferred = !calculateMarketTechnical
-                if summary.marketUpdated { invalidateMarketPricePathLookup() }
-            } catch MarketDataStore.DataError.noCurrentQuote(let date) {
-                summary.previousMarketQuoteDate = date
-                simLog.addLog("Yahoo 大盤尚無當日交易行情，保留原資料。")
-            } catch {
-                summary.marketFailed = true
-                simLog.addLog("Yahoo 大盤更新失敗：\(error.localizedDescription)")
-            }
-        }
-        if !rawPricesOnly {
-            // Legacy callers may refresh only already-valid same-day states.
-            for stock in stocks { refreshSameDayMarketSimulation(for: stock, asOf: now) }
-        }
-        if updateMarket && checksMarketHolidayFallback {
-            await finishYahooTradingDayCheck(&summary, expectedStocks: stocks.count, asOf: now)
-        }
-        if !rawPricesOnly, !stocks.isEmpty, !summary.pausedForDay { scheduleIntradayYahooUpdates(stocks, asOf: now) }
-        return summary
-    }
-
-    private nonisolated static func requestYahooPrice(
-        stockID: String, index: Int, session: URLSession
-    ) async -> YahooStockHTTPResult {
-        do {
-            try Task.checkCancellation()
-            guard let url = URL(string: "https://tw.stock.yahoo.com/quote/" + stockID) else {
-                throw URLError(.badURL)
-            }
-            let (data, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: 30))
-            try Task.checkCancellation()
-            return .init(index: index, data: data, statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0,
-                         failure: nil)
-        } catch {
-            return .init(index: index, data: Data(), statusCode: 0, failure: error.localizedDescription)
-        }
-    }
-
-    /// Single-stock callers share the same transport and serial persistence path.
-    @MainActor
-    func fetchYahooPrice(_ stock: Stock, asOf now: Date) async -> YahooQuoteResult {
-        let response = await Self.requestYahooPrice(stockID: stock.sId, index: 0, session: priceSession)
-        return applyYahooPrice(response, to: stock, asOf: now)
-    }
-
-    /// No suspension between validation and save: replies cannot interleave SwiftData writes.
-    @MainActor
-    private func applyYahooPrice(_ response: YahooStockHTTPResult, to stock: Stock,
-                                 asOf now: Date) -> YahooQuoteResult {
-        guard !Task.isCancelled, stock.modelContext === context,
-              !context.deletedModelsArray.contains(where: { ($0 as? Stock) === stock }) else {
-            return YahooQuoteResult(succeeded: false, updated: false)
-        }
-        do {
-            if let failure = response.failure {
-                throw MarketDataStore.DataError.invalidResponse(failure)
-            }
-            guard (200..<300).contains(response.statusCode),
-                  let html = String(data: response.data, encoding: .utf8),
-                  let regex = try? NSRegularExpression(pattern: #"<time\s+(?:datatime|datetime)="([^"]+)""#),
-                  let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-                  let range = Range(match.range(at: 1), in: html),
-                  let dt = twDateTime.strictDateFromString(String(html[range]), format: "yyyy/MM/dd HH:mm")
-                    ?? twDateTime.dateFromInternetTimestamp(String(html[range])),
-                  dt <= now.addingTimeInterval(twDateTime.quoteFutureTolerance),
-                  let open = YahooValueParser.labeledValue("開盤", inHTML: html).flatMap({ YahooValueParser.price($0) }),
-                  let high = YahooValueParser.labeledValue("最高", inHTML: html).flatMap({ YahooValueParser.price($0) }),
-                  let low = YahooValueParser.labeledValue("最低", inHTML: html).flatMap({ YahooValueParser.price($0) }),
-                  let close = YahooValueParser.labeledValue("成交", inHTML: html).flatMap({ YahooValueParser.price($0) }),
-                  let volume = YahooValueParser.labeledValue("總量", inHTML: html).flatMap({ YahooValueParser.volume($0) }),
-                  high >= max(open, close), low <= min(open, close) else {
-                throw MarketDataStore.DataError.invalidResponse("Yahoo 個股當日時間或行情無效")
-            }
-            if twDateTime.startOfDay(dt) < twDateTime.startOfDay(now) {
-                simLog.addLog("\(stock.sId) Yahoo 尚無當日交易行情，保留原資料。")
-                return YahooQuoteResult(succeeded: false, updated: false, quoteDate: dt)
-            }
-            guard twDateTime.startOfDay(dt) == twDateTime.startOfDay(now) else {
-                throw MarketDataStore.DataError.invalidResponse("Yahoo 個股行情日期無效")
-            }
-            let trade = try Trade.ensureTrade(in: context, for: stock, on: dt)
-            if trade.dataSource == "yahoo", trade.dateTime > dt {
-                return YahooQuoteResult(succeeded: false, updated: false)
-            }
-            let authoritative = trade.dataSource == "TWSE" && trade.priceClose.isFinite && trade.priceClose > 0
-            let changed = !authoritative && (trade.dataSource != "yahoo"
-                || trade.dateTime != dt || trade.priceClose != close || trade.priceOpen != open
-                || trade.priceHigh != high || trade.priceLow != low || trade.volumeClose != volume)
-            if changed {
-                trade.dateTime = dt; trade.priceOpen = open; trade.priceHigh = high
-                trade.priceLow = low; trade.priceClose = close; trade.volumeClose = volume
-                trade.dataSource = "yahoo"
-                let day = twDateTime.startOfDay(dt)
-                try persistDirtyState(for: stock, plan: RecalculationPlan(
-                    technical: .from(day), simulation: .none))
-                timeLastTrade = max(timeLastTrade, dt)
-            }
-            stock.yahooCheckedAt = now
-            try context.save()
-            // A pre-close quote received after close is still a pre-close quote.
-            if dt >= twDateTime.time1330(dt) {
-                defaults.recordYahooCloseRefresh(stockIDs: [stock.sId], at: dt)
-            }
-            simLog.markYahooRecovered(stockID: stock.sId)
-            return YahooQuoteResult(succeeded: true, updated: changed, quoteDate: dt)
-        } catch {
-            simLog.addLog("\(stock.sId) Yahoo 更新失敗：\(error.localizedDescription)")
-            return YahooQuoteResult(succeeded: false, updated: false)
-        }
-    }
-
-    struct LiveMarketContext {
+    struct LiveMarketContext: Sendable {
         let asOf: Date
         let previousTradingDay: Date
     }
@@ -1192,11 +883,11 @@ class Technical {
         guard let range = checkedMarketSequence, range.contains(key) else { return nil }
         // Source absence may use the prior state; a present row whose technical
         // save failed is unfinished work, not an absent source observation.
-        if !hasInjectedMarketLookup,
+        if (!hasInjectedMarketLookup || workerUsesSavedMarket),
            (try? MarketDay.fetchSameDay(as: date, in: context)) != nil { return nil }
         if let saved = checkedMarketObservations[key] { return saved }
         let result: MarketPricePathLookup.Observation?
-        if hasInjectedMarketLookup {
+        if hasInjectedMarketLookup && !workerUsesSavedMarket {
             result = marketPricePathLookup.observation(before: key)
         } else if let row = try? MarketDay.fetchOfficialRawPredecessors(before: key, in: context, limit: 1).last,
                   let stocks = try? Stock.fetchGrouped(in: context),
@@ -1224,7 +915,7 @@ class Technical {
     /// its explicit live fallback, not the history lookup used by S/P10.
     /// Fetch current models so pending MarketDay edits cannot reuse stale values.
     func marketReadinessObservation(on date: Date) -> MarketPricePathLookup.Observation? {
-        if hasInjectedMarketLookup {
+        if hasInjectedMarketLookup && !workerUsesSavedMarket {
             guard let liveMarketContext else { return marketPricePathLookup.observation(on: date) ?? checkedMarketObservation(on: date) }
             return marketPricePathLookup.liveObservation(on: date, asOf: liveMarketContext.asOf,
                 previousTradingDay: liveMarketContext.previousTradingDay)
@@ -1259,381 +950,6 @@ class Technical {
         return previous
     }
 
-    func refreshLivePriceScenarios(_ stocks: [Stock], asOf: Date? = nil,
-                                   readSession: OfficialPriceReadSession? = nil) {
-        runP10(stocks, asOf: asOf ?? liveMarketContext?.asOf ?? twDateTime.now(),
-               readSession: readSession)
-    }
-
-    /// A market tick changes today's votes even if this stock's quote did not move.
-    @MainActor
-    func refreshSameDayMarketSimulation(for stock: Stock, asOf date: Date) {
-        lastRecalculationTrace = RecalculationTrace()
-        guard !hasPendingDataRuleMigration(in: [stock]), !stock.requiresHistoryRebuild,
-              let latest = try? Trade.last(in: context, for: stock),
-              twDateTime.startOfDay(latest.dateTime) == twDateTime.startOfDay(date),
-              stock.technicalDirtyFrom != nil || stock.simulationDirtyFrom != nil else { return }
-        do {
-            _ = try recalculate(stock: stock, plan: RecalculationPlan(
-                technical: stock.technicalDirtyFrom.map { .from($0) } ?? .none,
-                simulation: stock.simulationDirtyFrom.map { .from($0) } ?? .none,
-                resumePendingTechnicalWork: true))
-        } catch {
-            simLog.addLog("\(stock.sId) 當日重算未完成，保留待辦：\(error)")
-        }
-    }
-
-    @MainActor
-    func scheduleIntradayYahooUpdates(_ stocks: [Stock], asOf now: Date = twDateTime.now()) {
-        invalidateTimer()
-        guard !stocks.isEmpty, !isOffDay, yahooSchedulingIsForeground,
-              let next = yahooBatchSchedule.nextDate(asOf: now) else { return }
-        let stockIDs = stocks.map(\.sId)
-
-        timer = Timer.scheduledTimer(withTimeInterval: max(0.01, next.timeIntervalSince(now)), repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard !self.isOffDay, self.yahooSchedulingIsForeground,
-                      twDateTime.now() < YahooBatchSchedule.automaticEnd(twDateTime.now()) else {
-                    self.invalidateTimer()
-                    return
-                }
-                let currentStocks = (try? Stock.fetch(in: self.context, sId: stockIDs)) ?? []
-                if let automaticYahooUpdateRequest = self.automaticYahooUpdateRequest {
-                    automaticYahooUpdateRequest(currentStocks)
-                } else {
-                    _ = await self.updateYahooPrices(stocks: currentStocks)
-                }
-            }
-        }
-
-        if let timer, timer.isValid {
-            simLog.addLog("Yahoo 盤中更新排程：" + String(format: "%.1fs", timer.fireDate.timeIntervalSince(twDateTime.now())))
-        }
-    }
-        
-    func downloadStocks(doItNow:Bool = false) { //每10天下載股票代號簡稱清單
-        if doItNow {
-            twseDailyMI()
-        } else if let timeStocksDownloaded = defaults.timeStocksDownloaded {
-            let days = twDateTime.now().timeIntervalSince(timeStocksDownloaded) / 86400
-            if days < 0 || days > 10 {    //10天更新一次
-                twseDailyMI()
-            } else {
-                simLog.addLog("stocks list 上次：\(twDateTime.stringFromDate(timeStocksDownloaded,format: "yyyy/MM/dd HH:mm:ss")), next in \(String(format:"%.1f",10 - days))d")
-            }
-        } else {
-            twseDailyMI()
-        }
-    }
-    
-    func downloadTrades(
-        _ stocks: [Stock],
-        requestAction: simAction? = nil,
-        allStocks: [Stock]? = nil,
-        completion: (() -> Void)? = nil
-    ) {
-        if let action = requestAction {
-            self.runRequest(
-                stocks,
-                action: action,
-                allStocks: allStocks,
-                completion: completion
-            )
-        } else {
-            let now = twDateTime.now()
-            let last1332 = twDateTime.time1330(twDateTime.yesterday(now), delayMinutes: 2)
-            let time1332 = twDateTime.time1330(now, delayMinutes: 2)
-            let time0858 = twDateTime.time0900(now, delayMinutes: -2)
-            if timeTradesUpdated > time1332 {
-                simLog.addLog("上次更新是今天收盤之後。")
-                self.progressNotify(-9)
-            } else if (isOffDay && twDateTime.isDateInToday(timeTradesUpdated, asOf: now)) {
-                simLog.addLog("休市日且今天已更新。")
-                self.progressNotify(-9)
-            } else if timeTradesUpdated > last1332 && now < time0858 {
-                simLog.addLog("今天還沒開盤且上次更新是昨收盤後。")
-                self.progressNotify(-9)
-                self.setupTimer(allStocks ?? stocks)
-            } else {
-                self.runRequest(allStocks ?? stocks, action: (realtime ? .realtime : .newTrades))
-            }
-        }
-    }
-    
-    private let allGroup:DispatchGroup = DispatchGroup()
-    //這是stocks共用的group，等候全部的背景作業完成時通知主畫面
-    private let twseGroup:DispatchGroup = DispatchGroup() //這是控制twse依序下載以避免同時多條連線被拒
-    private var stockCount:Int = 0
-    private var stockProgress:Int = 0
-    private var stockAction:String = ""
-    private(set) var isRequestActive = false
-    private func progressNotify(_ increase:Int = 0) {
-        DispatchQueue.main.async {
-            if increase >= 0 {
-                self.stockProgress += (self.stockProgress < self.stockCount ? increase : 0)
-                let message = OperationProgress.message(position: self.stockProgress,
-                    total: self.stockCount, self.stockAction)
-                NotificationCenter.default.post(name: Notification.Name("requestRunning"), object: nil, userInfo: ["msg":message])  //通知股群清單計算的進度
-            } else if increase < -1 {   //不用更新股價，pass!
-                NotificationCenter.default.post(name: Notification.Name("requestRunning"), object: nil, userInfo: ["msg":"pass!"])
-            } else {    //股價更新完畢，解除UI「背景作業中」的提示
-                NotificationCenter.default.post(name: Notification.Name("requestRunning"), object: nil, userInfo: ["msg":""])
-            }
-        }
-    }
-
-    @MainActor private func runRequest(
-        _ stocks: [Stock],
-        action: simAction = .realtime,
-        allStocks: [Stock]? = nil,
-        completion: (() -> Void)? = nil
-    ) {
-        if hasPendingDataRecalculation(in: stocks) {
-            simLog.addLog(
-                "\(action) 暫停：尚未完成正式資料重算。"
-            )
-            requiredDataRuleMigrationRequest?(stocks)
-            completion?()
-            return
-        }
-        guard !isRequestActive else {
-            simLog.addLog("已有股價下載或重算作業，略過重複要求。")
-            completion?()
-            return
-        }
-        guard !calendarRequestPending else {
-            simLog.addLog("TWSE 休市日曆查詢中，略過重複更新。")
-            nextInterval = 30
-            completion?()
-            return
-        }
-        isRequestActive = true
-        calendarRequestPending = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await refreshTradingCalendar()
-            calendarRequestPending = false
-            performRunRequest(
-                stocks,
-                action: action,
-                allStocks: allStocks,
-                completion: completion
-            )
-        }
-    }
-
-    @MainActor private func performRunRequest(
-        _ stocks: [Stock],
-        action: simAction = .realtime,
-        allStocks: [Stock]? = nil,
-        completion: (() -> Void)? = nil
-    ) {
-        self.stockCount = stocks.count
-        simLog.addLog("\(action)(\(stocks.count)) " + twDateTime.stringFromDate(timeTradesUpdated, format: "上次：yyyy/MM/dd HH:mm:ss") + (isOffDay ? " 今天休市" : " \(self.isMarketingTime ? "盤中待續" : "已收盤")"))
-        if self.stockProgress > 0 {
-            simLog.addLog("\t前查價未完？？？(\(self.stockProgress)/\(self.stockCount))")
-            self.nextInterval = 30
-            self.isRequestActive = false
-            self.progressNotify(-9)
-            completion?()
-            return
-        }
-        if netConnect.isNotOK() {
-            simLog.addLog("暫停查價：網路未連線。")
-            self.isRequestActive = false
-            self.progressNotify(-9)
-            completion?()
-            return
-        }
-//        self.twseCount = 0
-        self.stockProgress = (action == .realtime && self.realtime) ? 0 : 1
-        if action == .realtime && self.realtime {
-            for stock in stocks {
-                allGroup.enter()
-                self.stockAction = (isOffDay ? "休市日" : "查詢盤中價")
-                let op = BlockOperation { [weak self] in
-                    guard let self else { return }
-                    // Capture a stable identifier to avoid non-Sendable capture warnings
-                    let sId = stock.sId
-                    Task { @MainActor in
-                        // Use the original stock reference only on the main actor where it's safe
-                        // Verify id to ensure we're still operating on the intended stock if needed
-                        if stock.sId == sId {
-                            self.yahooQuote(stock)
-                        } else {
-                            // Fallback: if identity changed, try to fetch by id and proceed if found
-                            if let fetched = try? Stock.fetch(in: self.context, sId: [sId]).first {
-                                self.yahooQuote(fetched)
-                            }
-                        }
-                    }
-                }
-                operation.serialQueue.addOperation(op)
-
-//                operation.serialQueue.addOperation { [weak self] in
-//                    guard let strongSelf = self else { return }
-//                    let capturedStock = stock
-//                    Task { @MainActor in
-//                        strongSelf.yahooQuote(capturedStock)
-//                    }
-//                }
-            }
-        } else {
-            // Publish the current subject before work. One task owns the entire
-            // sequence so yielding for UI rendering cannot advance another stock.
-            allGroup.enter()
-            Task { @MainActor in
-                await self.recalculateExistingStocks(stocks, action: action)
-                self.allGroup.leave()
-            }
-        }
-        allGroup.notify(queue: .main) {
-            self.stockProgress = 0
-            self.stockAction = ""
-            self.isRequestActive = false
-            if  action != .realtime || twDateTime.inMarketingTime() || !self.isMarketingTime {
-                self.timeTradesUpdated = twDateTime.now() //收盤後仍有可能是剛睡醒的收盤前價格？那就維持前timeTradesUpdated不能動
-            }
-            defaults.setTimeTradesUpdated(self.timeTradesUpdated,)
-            simLog.addLog("\(self.isOffDay ? "休市日" : "完成") \(action)\(self.isOffDay ? "" : "(\(stocks.count))") \(twDateTime.stringFromDate(self.timeTradesUpdated, format: "HH:mm:ss")) \(self.isMarketingTime ? "盤中待續" : "已收盤")")
-            self.progressNotify(-1) //解除UI「背景作業中」的提示
-            completion?()
-//            DispatchQueue.main.async {
-//                NotificationCenter.default.post(name: Notification.Name("requestRunning"), object: nil, userInfo: ["msg":""])  //解除UI「背景作業中」的提示
-//            }
-            if self.realtime{
-                self.setupTimer(allStocks ?? stocks, timeInterval: self.nextInterval)
-            }
-        }
-    }
-    
-    /// Manual intent is already saved with its S boundary. This local lane must
-    /// never enter the price/calendar dispatcher, reset its timer, or recover
-    /// another stock. The UI owns any independently queued price request.
-    private(set) var manualRecalculationTask: Task<Void, Never>?
-    private var manualRecalculationID: UUID?
-
-    func recalculateManualInput(_ stock: Stock, completion: @escaping (String?) -> Void = { message in
-        if let message { simLog.addLog(message) }
-    }) {
-        let previous = manualRecalculationTask
-        let id = UUID()
-        manualRecalculationID = id
-        manualRecalculationTask = Task { @MainActor in
-            defer {
-                if self.manualRecalculationID == id {
-                    self.manualRecalculationTask = nil
-                    self.manualRecalculationID = nil
-                }
-            }
-            await previous?.value
-            // Legacy callers may arrive during an independent price request.
-            // Keep the saved intent queued without changing that request's scope.
-            while self.isRequestActive && !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            guard !Task.isCancelled else {
-                completion("操作已保存，重算已中斷；本股仍待重算")
-                return
-            }
-            self.isRequestActive = true
-            let originalLiveContext = self.liveMarketContext
-            var message: String?
-            do {
-                await Task.yield()
-                if Task.isCancelled {
-                    message = "操作已保存，重算已中斷；本股仍待重算"
-                } else if self.hasPendingDataRuleMigration(in: [stock]) {
-                    message = "操作已保存，本股尚待資料規則更新"
-                } else {
-                    let now = twDateTime.now()
-                    if self.liveMarketContext == nil,
-                       let latest = try Trade.last(in: self.context, for: stock),
-                       latest.simMarketIsProvisional,
-                       twDateTime.isSameDay(latest.dateTime, now),
-                       let previous = await self.latestCompletedTWSETradingDay(asOf: twDateTime.startOfDay(now)) {
-                        // This lookup only reads the existing calendar snapshot.
-                        self.liveMarketContext = .init(asOf: now, previousTradingDay: previous)
-                    }
-                    _ = try await self.recoverOrMigrateRecalculationState(for: stock)
-                    if self.hasPendingDataRecalculation(in: [stock]) || Task.isCancelled {
-                        message = self.lastRecalculationTrace.simulationDependencyIssue?.statusText
-                            ?? "操作已保存，本股仍有資料待補齊或重算"
-                    } else {
-                        // A pending dependency must never enter P10's recovery
-                        // callback. Valid scenarios use existing prices only.
-                        self.runP10([stock])
-                    }
-                }
-            } catch {
-                message = "操作已保存，重算失敗，保留待辦：\(error.localizedDescription)"
-            }
-            self.liveMarketContext = originalLiveContext
-            self.isRequestActive = false
-            completion(message)
-        }
-    }
-
-    func recalculateExistingStocks(_ stocks: [Stock], action: simAction) async {
-        let originalLiveContext = liveMarketContext
-        let now = twDateTime.now()
-        if liveMarketContext == nil, stocks.contains(where: { stock in
-            guard let latest = try? Trade.last(in: context, for: stock) else { return false }
-            return latest.simMarketIsProvisional && twDateTime.startOfDay(latest.dateTime) == twDateTime.startOfDay(now)
-        }), let previous = await latestCompletedTWSETradingDay(asOf: twDateTime.startOfDay(now)) {
-            liveMarketContext = .init(asOf: now, previousTradingDay: previous)
-        }
-        defer { liveMarketContext = originalLiveContext }
-        stockCount = stocks.count
-        let stage: String
-        switch action {
-        case .newTrades, .allTrades, .tUpdateAll: stage = "正在重算技術值與模擬"
-        default: stage = "正在重算模擬"
-        }
-        for (index, stock) in stocks.enumerated() {
-            stockProgress = index + 1
-            let message = OperationProgress.message(position: index + 1, total: stocks.count,
-                "\(stock.sId) \(stock.sName) \(stage)")
-            NotificationCenter.default.post(name: Notification.Name("requestRunning"),
-                object: nil, userInfo: ["msg": message])
-            await Task.yield()
-            technicalUpdate(stock: stock, action: action)
-            runP10([stock])
-        }
-    }
-
-    func setupTimer(_ stocks:[Stock], timeInterval:TimeInterval?=nil, asOf now: Date = twDateTime.now()) {
-        // Local recalculation still reaches this legacy completion hook. In
-        // the App, every subsequent price tick belongs to the daily pipeline.
-        if automaticYahooUpdateRequest != nil {
-            scheduleIntradayYahooUpdates(stocks, asOf: now)
-            return
-        }
-        self.invalidateTimer()
-        self.timer = Timer.scheduledTimer(withTimeInterval: (timeInterval ?? self.marketTimeInterval), repeats: false) {_ in
-            self.runRequest(stocks, action: .realtime)
-        }
-        if let t = self.timer, t.isValid {
-            simLog.addLog("timer scheduled in " + String(format:"%.1fs",t.fireDate.timeIntervalSince(twDateTime.now())))
-        }
-    }
-    
-    func invalidateTimer() {
-        self.nextInterval = nil
-        if let t = self.timer, t.isValid {
-            t.invalidate()
-            self.timer = nil
-            simLog.addLog("timer invalidated.")
-        }
-    }
-
-    var hasScheduledPriceUpdate: Bool {
-        timer?.isValid == true
-    }
-
-    
-    
     /*
      action         | tUpdate | simUpdate | simReset
      ---------------+---------+-----------+----------
@@ -1645,11 +961,11 @@ class Technical {
      simUpdateAll   |         |     v     |
      simResetAll    |    v    |     v     |    v
      */
-    
+
     var countTWSE:Int? = nil
     var progressTWSE:Int? = nil
     var errorTWSE:Int = 0
-    private(set) var lastRecalculationTrace = RecalculationTrace()
+    fileprivate(set) var lastRecalculationTrace = RecalculationTrace()
 
     @discardableResult
     func recalculate(stock: Stock, plan requestedPlan: RecalculationPlan) throws -> RecalculationTrace {
@@ -1657,7 +973,7 @@ class Technical {
         return try recalculate(stock: stock, plan: requestedPlan, verifiedWindow: trades)
     }
 
-    private func recalculate(stock: Stock, plan requestedPlan: RecalculationPlan,
+    fileprivate func recalculate(stock: Stock, plan requestedPlan: RecalculationPlan,
                              verifiedWindow trades: [Trade]) throws -> RecalculationTrace {
         var plan = requestedPlan
         guard !trades.isEmpty else {
@@ -1734,6 +1050,9 @@ class Technical {
         var userActionSummary = UserActionRecalculationSummary()
         if !plan.deferSimulation && (plan.technical != .none || plan.simulation != .none) {
             for trade in trades where trade.isBeforeSimulationStart {
+                if context.author == "simStock3.worker-replay", trade.hasNormalizedPreSimulationValues {
+                    continue
+                }
                 let reversal = trade.simReversed
                 let investment = trade.simInvestByUser
                 let deferIntent = plan.resetPolicy == .preserveUserActions
@@ -1957,7 +1276,7 @@ class Technical {
 
     // The save seam is used only by isolated persistence-failure fixtures.
     var recalculationSave: (() throws -> Void)?
-    private func saveRecalculation() throws {
+    fileprivate func saveRecalculation() throws {
         if let recalculationSave { try recalculationSave() } else { try context.save() }
     }
 
@@ -2024,6 +1343,34 @@ class Technical {
         try saveRecalculation()
     }
 
+    /// A quote replacing only the final visible day, with a verified unchanged
+    /// rolling origin and no earlier pending T, has exactly one write day.
+    /// Persist the identical durable work without loading the whole history.
+    /// Every uncertain/migration case uses the original planner.
+    func persistOrdinaryQuoteCheckpoint(stock: Stock, quote: Trade, day: Date) throws -> Bool {
+        guard stock.technicalStateVersion == Self.currentTechnicalStateVersion,
+              stock.simulationStateVersion == Self.currentSimulationStateVersion,
+              stock.technicalDirtyFrom == nil, stock.technicalPendingWork == nil,
+              !stock.requiresHistoryRebuild,
+              let first = stock.calculationWindow.firstPriceDate,
+              stock.savedRollingOrigin == TechnicalRollingOrigin(
+                requestStart: twDateTime.startOfDay(stock.dateRequestStart),
+                firstPrice: first, version: Self.currentTechnicalStateVersion)
+        else { return false }
+        let tail = try Trade.marketDependencyTail(in: context, for: stock, from: day)
+        guard tail.count == 1, tail.first === quote,
+              twDateTime.startOfDay(quote.dateTime) == day else { return false }
+        let plan = RecalculationPlan(technical: .from(day), simulation: .none)
+        // All ordinary and path outputs are on the final day; any derived
+        // statistic dependency can only target a later, non-ordinary row.
+        let work = plannedTechnicalWork(stock: stock, scope: plan.technical, trades: tail)
+        stock.technicalPendingWork = try work.encoded()
+        RecalculationInvalidation.stockTechnical(stock, writes: work.allDates(in: tail.map(\.dateTime)), trades: tail)
+        mergePendingRecalculation(stock: stock, plan: plan, trades: tail)
+        try saveRecalculation()
+        return true
+    }
+
     private func plannedTechnicalWork(stock: Stock, scope: TechnicalRecalculationScope,
                                       trades: [Trade], changedDates: Set<Date>? = nil) -> TechnicalReplayWork {
         let dates = trades.map(\.dateTime)
@@ -2082,7 +1429,7 @@ class Technical {
         return request.includingStatisticDependencies(trades: trades)
     }
 
-    private struct RecalculationRequirements {
+    fileprivate struct RecalculationRequirements {
         let historyRebuild: Bool
         let technicalHistoryRebuild: Bool
         let completedHistoryReplay: Bool
@@ -2094,16 +1441,16 @@ class Technical {
 
         init(stock: Stock, trades: [Trade]) {
             completedHistoryReplay = stock.needsCompletedHistoryReplay(trades: trades,
-                version: Technical.currentTechnicalStateVersion)
+                version: StockCalculationCore.currentTechnicalStateVersion)
             historyRebuild = stock.requiresHistoryRebuild
             technicalHistoryRebuild = stock.technicalDirtyFrom == .distantPast
             technicalMigration = trades.count >= 250 && !trades.contains(where: \.tUpdated)
             technicalVersionMigration = stock.technicalStateVersion
-                < Technical.currentTechnicalStateVersion
+                < StockCalculationCore.currentTechnicalStateVersion
             volumeStatisticsMigration = trades.count > 1
                 && trades.contains { OrdinaryTechnicalPreservation.eligibleVolume($0) && $0.volumeClose > 0 }
                 && trades.dropFirst().allSatisfy { $0.vMa20 == 0 && $0.vMa60 == 0 }
-            simulationMigration = stock.simulationStateVersion < Technical.currentSimulationStateVersion
+            simulationMigration = stock.simulationStateVersion < StockCalculationCore.currentSimulationStateVersion
             isPending = !trades.isEmpty && (
                 stock.technicalDirtyFrom != nil || stock.simulationDirtyFrom != nil
                     || completedHistoryReplay || technicalMigration || technicalVersionMigration
@@ -2114,256 +1461,8 @@ class Technical {
 
     /// Count actual replay work after all official inputs have been collected.
     /// Keep legacy-data detection identical to recovery, even without dirty flags.
-    func stocksRequiringRecalculation(in stocks: [Stock],
-                                      readSession: OfficialPriceReadSession? = nil) -> [Stock] {
-        stocks.filter { stock in
-            if readSession?.ledger.hasCompletedWork(stock) == true { return false }
-            guard let trades = try? (readSession?.stockTrades(stock)
-                ?? Trade.fetchCalculationWindow(in: context, for: stock)) else {
-                // Let recovery report the fetch failure and keep realtime blocked.
-                return true
-            }
-            let visible = trades.filter {
-                $0.dateTime >= twDateTime.startOfDay(stock.dateRequestStart)
-                    && $0.priceClose.isFinite && $0.priceClose > 0
-            }
-            stock.installCalculationWindow(from: visible)
-            return RecalculationRequirements(stock: stock, trades: visible).isPending
-        }
-    }
-
-    @discardableResult
-    func recoverOrMigrateRecalculationState(
-        for stock: Stock,
-        readSession: OfficialPriceReadSession? = nil,
-        onProgress: ((String) -> Void)? = nil
-    ) async throws -> UserActionRecalculationSummary {
-        if readSession?.ledger.hasCompletedWork(stock) == true { return UserActionRecalculationSummary() }
-        let trades = try readSession?.stockTrades(stock).filter { $0.priceClose.isFinite && $0.priceClose > 0 }
-            ?? Trade.fetchCalculationWindow(in: context, for: stock)
-        guard !trades.isEmpty else { return UserActionRecalculationSummary() }
-
-        let needs = RecalculationRequirements(stock: stock, trades: trades)
-        let previousTechnicalVersion = stock.technicalStateVersion
-        let previousSimulationVersion = stock.simulationStateVersion
-        if needs.isPending {
-            if needs.technicalMigration || needs.technicalVersionMigration
-                || needs.volumeStatisticsMigration {
-                onProgress?(
-                    "正在更新新版技術與模擬資料"
-                    + "（T\(previousTechnicalVersion)/S\(previousSimulationVersion)"
-                    + " → \(Self.dataRuleVersion)）"
-                )
-            } else if needs.simulationMigration {
-                onProgress?(
-                    "正在套用新版模擬規則"
-                    + "（S\(previousSimulationVersion) → S\(Self.currentSimulationStateVersion)）"
-                )
-            } else if needs.completedHistoryReplay {
-                onProgress?("歷史已確認，正在完整滾動重算技術值與模擬")
-            } else if needs.historyRebuild {
-                onProgress?(needs.technicalHistoryRebuild
-                    ? "正在完整重算技術值與模擬"
-                    : "正在完整重算模擬")
-            } else {
-                onProgress?("正在恢復未完成的資料重算")
-            }
-            // The migration runs synchronously on the model context's actor.
-            // Yield once after publishing progress so SwiftUI can render the
-            // recalculation status before the main actor begins the full pass.
-            await Task.yield()
-            // Re-enter through the read session after yielding: a saved source
-            // change can have invalidated the earlier window while UI rendered.
-            let pendingRows = context.insertedModelsArray + context.changedModelsArray + context.deletedModelsArray
-            let mayHaveUnsavedTrades = pendingRows.contains { ($0 as? Trade)?.stock === stock }
-            let current: [Trade]
-            if let readSession, !mayHaveUnsavedTrades {
-                let lower = twDateTime.startOfDay(stock.dateRequestStart)
-                current = try readSession.stockTrades(stock).filter {
-                    !$0.isDeleted && $0.dateTime >= lower && $0.priceClose.isFinite && $0.priceClose > 0
-                }
-            } else {
-                current = try Trade.fetchCalculationWindow(in: context, for: stock)
-            }
-            stock.installCalculationWindow(from: current)
-            let needs = RecalculationRequirements(stock: stock, trades: current)
-            guard needs.isPending else { return UserActionRecalculationSummary() }
-            let previousTechnicalVersion = stock.technicalStateVersion
-            let previousSimulationVersion = stock.simulationStateVersion
-            let plan = RecalculationPlan(
-                technical: needs.completedHistoryReplay || needs.technicalHistoryRebuild || needs.technicalMigration || needs.technicalVersionMigration
-                    || needs.volumeStatisticsMigration
-                    ? .all
-                    : stock.technicalDirtyFrom.map { .from($0) } ?? .none,
-                simulation: needs.completedHistoryReplay || needs.historyRebuild || needs.technicalVersionMigration || needs.simulationMigration
-                    ? .all
-                    : stock.simulationDirtyFrom.map { .from($0) } ?? .none,
-                resetDerivedSimulationState: needs.completedHistoryReplay || needs.technicalVersionMigration
-                    || needs.simulationMigration
-                    || stock.simulationDirtyFrom != nil,
-                resumePendingTechnicalWork: true
-            )
-            // Each actual T/S writer initializes only the range it can finish.
-            // Pre-clearing the whole window would erase a missing-dependency
-            // S tail, or persist cleared results after cancellation at the yield.
-            let trace: RecalculationTrace
-            do {
-                trace = try recalculate(stock: stock, plan: plan, verifiedWindow: current)
-            } catch {
-                if needs.historyRebuild {
-                    // A failed save must not expose partially rebuilt results
-                    // or lose the durable retry boundary in this process.
-                    StockHistory.invalidate(stock, technical: needs.technicalHistoryRebuild)
-                    stock.technicalStateVersion = previousTechnicalVersion
-                    stock.simulationStateVersion = previousSimulationVersion
-                }
-                throw error
-            }
-            let resultText: String
-            if let issue = trace.simulationDependencyIssue {
-                let day = trace.blockedSimulationDate.map { twDateTime.stringFromDate($0) + "起" } ?? ""
-                resultText = "已計算可用資料；\(day)\(issue.statusText)"
-            } else if !stock.calculationWindow.hasSimulationDates {
-                resultText = "技術數值已計算；尚未滿一年，沒有可模擬日期"
-            } else {
-                resultText = "可用範圍重算完成"
-            }
-            onProgress?(resultText)
-            simLog.addLog("\(stock.sId)\(stock.sName) \(resultText)："
-                + "T\(previousTechnicalVersion)/S\(previousSimulationVersion)"
-                + " → T\(stock.technicalStateVersion)/S\(stock.simulationStateVersion)")
-            return trace.userActions
-        }
-        return UserActionRecalculationSummary()
-    }
-
-    func pendingMigrationUserActions(in stocks: [Stock]) -> (stocks: Int, actions: Int) {
-        var stockCount = 0
-        var actionCount = 0
-        for stock in stocks where stock.technicalStateVersion < Self.currentTechnicalStateVersion
-            || stock.simulationStateVersion < Self.currentSimulationStateVersion {
-            let actions = (try? Trade.fetchUserActions(for: stock, in: context)) ?? []
-            let count = actions.reduce(into: 0) { total, trade in
-                total += trade.simReversed == "" ? 0 : 1
-                total += trade.simInvestByUser == 0 ? 0 : 1
-            }
-            guard count > 0 else { continue }
-            stockCount += 1
-            actionCount += count
-        }
-        return (stockCount, actionCount)
-    }
-
-    func hasPendingDataRuleMigration(in stocks: [Stock]) -> Bool {
-        stocks.contains {
-            $0.technicalStateVersion < Self.currentTechnicalStateVersion
-                || $0.simulationStateVersion < Self.currentSimulationStateVersion
-        }
-    }
-
-    func hasPendingDataRecalculation(in stocks: [Stock]) -> Bool {
-        stocks.contains {
-            $0.technicalStateVersion < Self.currentTechnicalStateVersion
-                || $0.simulationStateVersion < Self.currentSimulationStateVersion
-                || $0.technicalDirtyFrom != nil
-                || $0.simulationDirtyFrom != nil
-        }
-    }
-
-    func technicalUpdate (stock:Stock, action:simAction) {
-        if action == .realtime {
-            do {
-                guard let last = try Trade.last(in: context, for: stock) else { return }
-                _ = try recalculate(stock: stock, plan: RecalculationPlan(
-                    technical: .from(last.dateTime), simulation: .none))
-            } catch {
-                simLog.addLog("\(stock.sId) 盤中重算保存失敗，保留待辦：\(error)")
-            }
-            return
-        }
-
-        let plan: RecalculationPlan
-        switch action {
-        case .newTrades:
-            // Legacy callers do not provide a change set, so retain the safe full pass.
-            plan = RecalculationPlan(technical: .all, simulation: .all, resetDerivedSimulationState: true)
-        case .allTrades:
-            plan = RecalculationPlan(technical: .all, simulation: .all, resetDerivedSimulationState: true)
-        case .tUpdateAll:
-            plan = RecalculationPlan(
-                technical: .all,
-                simulation: .all,
-                resetDerivedSimulationState: true
-            )
-        /*
-        // RETIRED: The old simTesting action limited each live-stock run to
-        // three years without saving. InternalBacktestReport now supplies the
-        // period and isolated store directly.
-        case .simTesting:
-            plan = RecalculationPlan(
-                technical: .none,
-                simulation: .all,
-                resetPolicy: .clearUserActions,
-                resetDerivedSimulationState: true,
-                saveResults: false,
-                simulationEnd: twDateTime.calendar.date(
-                    byAdding: .year,
-                    value: 3,
-                    to: stock.dateStart
-                )
-            )
-        */
-        case .simUpdateAll:
-            plan = RecalculationPlan(
-                technical: .none,
-                simulation: .all,
-                resetDerivedSimulationState: true
-            )
-        case .simUpdateFrom(let date):
-            plan = RecalculationPlan(
-                technical: .none,
-                simulation: .from(date)
-            )
-        case .simResetAll:
-            plan = RecalculationPlan(
-                technical: .none,
-                simulation: .all,
-                resetDerivedSimulationState: true
-            )
-        case .TWSE, .realtime:
-            plan = .none
-        }
-
-        do {
-            let trace = try recalculate(stock: stock, plan: plan)
-            let tradesCount = (try? Trade.fetch(in: context, for: stock).count) ?? 0
-            let progress = self.progressTWSE ?? self.stockProgress
-            let count = self.countTWSE ?? self.stockCount
-            simLog.addLog("(\(progress)/\(count))\(stock.sId)\(stock.sName) 歷史價\(tradesCount)筆" + (trace.technicalDates.isEmpty ? "" : "/技術\(trace.technicalDates.count)筆") + (trace.simulationDates.isEmpty ? "" : "/模擬\(trace.simulationDates.count)筆") + " \(action)")
-        } catch {
-            simLog.addLog("\(stock.sId)\(stock.sName) 重算失敗：\(error)")
-        }
-    }
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
     //== 五檔價格試算建議 ==
-    struct P10 {
+    struct P10: Sendable {
         var rule:String? = nil
         var action:String? = nil
         var date:Date? = nil
@@ -2371,182 +1470,123 @@ class Technical {
         var H:[String] = []
     }
 
-    @MainActor
-    private(set) var p10ExecutionCount = 0
-    private func runP10(_ stocks: [Stock], asOf: Date = twDateTime.now(),
-                        testingScenarioMath: Bool = false, readSession: OfficialPriceReadSession? = nil) {
-        let ledger = UpdateWorkLedger.shared(in: context)
-        ledger.refresh()
-        let eligibleStocks = stocks.filter { stock in
-            guard testingScenarioMath || ((try? Trade.last(in: context, for: stock)).map {
-                IntradayScenarioPolicy.permits($0, asOf: asOf)
-            } == true) else {
-                if stock.p10Date != nil || stock.p10Action != nil { stock.p10Reset() }
-                return false
+    /// Shared P10 math: exact same historical tail, dependency check,
+    /// independent trial values and final formal restoration on the caller's
+    /// context. The main path supplies its existing ledger's cached rows.
+    func calculatePriceScenarios(_ stock: Stock, trades: [Trade], onStarted: () -> Void) -> P10 {
+        var p10 = P10()
+        if trades.count > 0 {
+            let trade = trades[trades.count - 1]
+            let prior = trades[max(0, trades.count - 2)].dateTime
+            prepareMarketPricePathLookup(from: min(prior,
+                liveMarketContext?.previousTradingDay ?? prior), through: trade.dateTime,
+                checkPendingChanges: true)
+            guard !trade.isBeforeSimulationStart,
+                  simulationDependencyIssue(trades: trades, index: trades.count - 1,
+                    technicalPendingFrom: stock.technicalDirtyFrom,
+                    technicalVersionIsCurrent: stock.technicalStateVersion == Self.currentTechnicalStateVersion) == nil else {
+                return p10
             }
-            return true
-        }
-        if eligibleStocks.isEmpty { try? context.save(); return }
-        let pendingDataStocks = eligibleStocks.filter { hasPendingDataRecalculation(in: [$0]) }
-        guard pendingDataStocks.isEmpty else {
-            simLog.addLog(
-                "P10 暫停：\(pendingDataStocks.count) 檔尚未完成正式資料重算。"
-            )
-            requiredDataRuleMigrationRequest?(pendingDataStocks)
-            return
-        }
-        for stock in eligibleStocks {
-            guard let quote = try? Trade.last(in: context, for: stock) else { continue }
-            if !testingScenarioMath && ledger.hasP10(stock, quote: quote) { continue }
-            let p10 = p10(stock, quote: quote)
-            if let action = p10.action {
-                stock.p10Action = p10.action
-                stock.p10Date = p10.date
-                stock.p10L = p10.L.joined(separator: "|")
-                stock.p10H = p10.H.joined(separator: "|")
-                stock.p10Rule = p10.rule
-                try? self.context.save()
-                simLog.addLog("P10:\(stock.sId)\(stock.sName):\(action)(L\(p10.L.count),H\(p10.H.count))")
-            } else if stock.p10Action != nil {
-                stock.p10Reset()
-                try? self.context.save()
+            let price = trade.priceClose
+            let originalHigh = trade.priceHigh
+            let originalLow = trade.priceLow
+            let originalHighDiff = trade.tHighDiff
+            let originalLowDiff = trade.tLowDiff
+            let originalReversal = trade.simReversed
+            let originalManualInvestment = trade.simInvestByUser
+            let rollingContext = (
+                try? ReplayRollingContext.seeded(
+                    before: trade.dateTime,
+                    for: stock,
+                    in: context
+                )
+            ) ?? ReplayRollingContext.seeded(before: trades.count - 1, in: trades)
+            guard price.isFinite, price > 0 else {
+                simLog.addLog("P10 略過 \(stock.sId)\(stock.sName)：成交價無效 \(price)")
+                return p10
             }
-            // This includes the valid result "no nearby action". A failed save
-            // cannot certify or reuse the restored formal state.
-            do {
-                try context.save()
-                ledger.refresh()
-                if p10.date != nil { ledger.rememberP10(stock, quote: quote) }
-            } catch { simLog.addLog("P10 保存失敗，未建立重用紀錄：\(error)") }
-        }
-    
-        func p10(_ stock: Stock, quote: Trade) -> P10 {
-            var p10 = P10()
-            let trades = (try? ledger.scenarioRows(for: stock, quote: quote, asOf: asOf,
-                loadedWindow: { readSession?.cachedScenarioWindow(for: stock) })) ?? []
-            if trades.count > 0 {
-                let trade = trades[trades.count - 1]
-                let prior = trades[max(0, trades.count - 2)].dateTime
-                prepareMarketPricePathLookup(from: min(prior,
-                    liveMarketContext?.previousTradingDay ?? prior), through: trade.dateTime,
-                    checkPendingChanges: true)
-                guard !trade.isBeforeSimulationStart,
-                      simulationDependencyIssue(trades: trades, index: trades.count - 1,
-                        technicalPendingFrom: stock.technicalDirtyFrom,
-                        technicalVersionIsCurrent: stock.technicalStateVersion == Self.currentTechnicalStateVersion) == nil else {
-                    return p10
+            onStarted()
+            let diff = priceDiff(price)
+            defer {
+                // P10 temporarily tries ten nearby prices on the live Trade.
+                // Recalculate once with the real quote so no scenario value or
+                // derived simulation field can leak into persistent storage.
+                trade.priceClose = price
+                trade.priceHigh = originalHigh
+                trade.priceLow = originalLow
+                trade.simReversed = originalReversal
+                trade.simInvestByUser = originalManualInvestment
+                var formalContext = rollingContext.fork()
+                tUpdate(
+                    trades,
+                    index: trades.count - 1,
+                    technicalContext: &formalContext.technical
+                )
+                simUpdate(
+                    trades,
+                    index: trades.count - 1,
+                    simulationContext: formalContext.simulation
+                )
+                updateStrategyFitState(trades, index: trades.count - 1)
+                formalContext.simulation.update(after: trade)
+                // The price trial only loads 251 rows. Older surviving manual
+                // actions still contribute to the stock's badges.
+                _ = try? Stock.repairUserActionSummaries(for: [stock], in: context,
+                    saveChanges: context.author != "simStock3.worker-replay")
+            }
+            p10.date = trade.date
+            for i in 1...10 {
+                let d = Double(i > 5 ? i - 5 : i - 6) //-5到-1，1到5
+                // Every quote is an independent what-if run. A previous
+                // quote may have found an action redundant, but must not
+                // remove it from the remaining quote trials.
+                trade.simReversed = originalReversal
+                trade.simInvestByUser = originalManualInvestment
+                trade.priceHigh = originalHigh
+                trade.priceLow = originalLow
+                trade.priceClose = price + (d * diff)
+                let overHL:Bool = (originalHighDiff == 10 && trade.priceClose > originalHigh) || (originalLowDiff == 10 && trade.priceClose < originalLow)
+                if overHL {
+                    continue //超過漲停或跌停的檔次就不用試算了
                 }
-                let price = trade.priceClose
-                let originalHigh = trade.priceHigh
-                let originalLow = trade.priceLow
-                let originalHighDiff = trade.tHighDiff
-                let originalLowDiff = trade.tLowDiff
-                let originalReversal = trade.simReversed
-                let originalManualInvestment = trade.simInvestByUser
-                let rollingContext = (
-                    try? ReplayRollingContext.seeded(
-                        before: trade.dateTime,
-                        for: stock,
-                        in: context
-                    )
-                ) ?? ReplayRollingContext.seeded(before: trades.count - 1, in: trades)
-                guard price.isFinite, price > 0 else {
-                    simLog.addLog("P10 略過 \(stock.sId)\(stock.sName)：成交價無效 \(price)")
-                    return p10
-                }
-                p10ExecutionCount += 1
-                let diff = priceDiff(price)
-                defer {
-                    // P10 temporarily tries ten nearby prices on the live Trade.
-                    // Recalculate once with the real quote so no scenario value or
-                    // derived simulation field can leak into persistent storage.
-                    trade.priceClose = price
-                    trade.priceHigh = originalHigh
-                    trade.priceLow = originalLow
-                    trade.simReversed = originalReversal
-                    trade.simInvestByUser = originalManualInvestment
-                    var formalContext = rollingContext.fork()
-                    tUpdate(
-                        trades,
-                        index: trades.count - 1,
-                        technicalContext: &formalContext.technical
-                    )
-                    simUpdate(
-                        trades,
-                        index: trades.count - 1,
-                        simulationContext: formalContext.simulation
-                    )
-                    updateStrategyFitState(trades, index: trades.count - 1)
-                    formalContext.simulation.update(after: trade)
-                    // The price trial only loads 251 rows. Older surviving manual
-                    // actions still contribute to the stock's badges.
-                    _ = try? Stock.repairUserActionSummaries(for: [stock], in: context)
-                }
-                p10.date = trade.date
-                for i in 1...10 {
-                    let d = Double(i > 5 ? i - 5 : i - 6) //-5到-1，1到5
-                    // Every quote is an independent what-if run. A previous
-                    // quote may have found an action redundant, but must not
-                    // remove it from the remaining quote trials.
-                    trade.simReversed = originalReversal
-                    trade.simInvestByUser = originalManualInvestment
-                    trade.priceHigh = originalHigh
-                    trade.priceLow = originalLow
-                    trade.priceClose = price + (d * diff)
-                    let overHL:Bool = (originalHighDiff == 10 && trade.priceClose > originalHigh) || (originalLowDiff == 10 && trade.priceClose < originalLow)
-                    if overHL {
-                        continue //超過漲停或跌停的檔次就不用試算了
+                var scenarioContext = rollingContext.fork()
+                tUpdate(
+                    trades,
+                    index: trades.count - 1,
+                    technicalContext: &scenarioContext.technical
+                )
+                simUpdate(
+                    trades,
+                    index: trades.count - 1,
+                    simulationContext: scenarioContext.simulation
+                )
+                updateStrategyFitState(trades, index: trades.count - 1)
+                scenarioContext.simulation.update(after: trade)
+                let simQty = trade.simQty
+                if (simQty.action == "買" || simQty.action == "賣") {
+                    let close = String(format: "%.2f", trade.priceClose)
+                    let value = (simQty.action == "買" ? String(format:"%.0f",simQty.qty) : String(format:"%.1f%%",simQty.roi))
+                    if trade.priceClose < price {
+                        p10.L.append("\(close)\(simQty.action)\(value)")
+                    } else {
+                        p10.H.append("\(close)\(simQty.action)\(value)")
                     }
-                    var scenarioContext = rollingContext.fork()
-                    tUpdate(
-                        trades,
-                        index: trades.count - 1,
-                        technicalContext: &scenarioContext.technical
-                    )
-                    simUpdate(
-                        trades,
-                        index: trades.count - 1,
-                        simulationContext: scenarioContext.simulation
-                    )
-                    updateStrategyFitState(trades, index: trades.count - 1)
-                    scenarioContext.simulation.update(after: trade)
-                    let simQty = trade.simQty
-                    if (simQty.action == "買" || simQty.action == "賣") {
-                        let close = String(format: "%.2f", trade.priceClose)
-                        let value = (simQty.action == "買" ? String(format:"%.0f",simQty.qty) : String(format:"%.1f%%",simQty.roi))
-                        if trade.priceClose < price {
-                            p10.L.append("\(close)\(simQty.action)\(value)")
+                    if p10.rule == nil {
+                        let effectiveReversal = trade.simProvisionalEffectiveReversal ?? trade.simReversed
+                        if effectiveReversal.contains("+") {
+                            p10.rule = String(effectiveReversal.prefix(1))
                         } else {
-                            p10.H.append("\(close)\(simQty.action)\(value)")
+                            p10.rule = trade.simRuleBuy
                         }
-                        if p10.rule == nil {
-                            let effectiveReversal = trade.simProvisionalEffectiveReversal ?? trade.simReversed
-                            if effectiveReversal.contains("+") {
-                                p10.rule = String(effectiveReversal.prefix(1))
-                            } else {
-                                p10.rule = trade.simRuleBuy
-                            }
-                        }
-                        if p10.action == nil {
-                            p10.action = simQty.action
-                        }
+                    }
+                    if p10.action == nil {
+                        p10.action = simQty.action
                     }
                 }
             }
-            return p10
         }
-        
+        return p10
     }
-
-#if DEBUG
-    @MainActor
-    func runP10ForTesting(_ stocks: [Stock]) {
-        // Historical fixtures exercise the mathematics/restoration separately
-        // from production eligibility, which has its own clocked tests.
-        runP10(stocks, testingScenarioMath: true)
-    }
-#endif
-
 
     private func priceDiff(_ price:Double) -> Double {  //每檔差額
         switch price {
@@ -2564,924 +1604,24 @@ class Technical {
             return 5    //1000元以上檔位
         }
     }
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    private func twseDailyMI() {
-        if netConnect.isNotOK() {
-            simLog.addLog("放棄代號更新：網路未連線。")
-            return
-        }
-        //        let y = calendar.component(.Year, fromDate: qDate) - 1911
-        //        let m = calendar.component(.Month, fromDate: qDate)
-        //        let d = calendar.component(.Day, fromDate: qDate)
-        //        let YYYMMDD = String(format: "%3d/%02d/%02d", y,m,d)
-        //================================================================================
-        //從當日收盤行情取股票代號名稱
-        //2017-05-24因應TWSE網站改版變更查詢方式為URLRequest
-        //https://www.twse.com.tw/exchangeReport/MI_INDEX?response=csv&date=20170523&type=ALLBUT0999
-
-        let url = URL(string: "https://www.twse.com.tw/exchangeReport/MI_INDEX?response=csv&type=ALLBUT0999")
-        let urlRequest = URLRequest(url: url!,timeoutInterval: 30)
-
-        let task = URLSession.shared.dataTask(with: urlRequest, completionHandler: {(data, response, error) in
-            if error == nil {
-                let big5 = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.dosChineseTrad.rawValue))
-                if let downloadedData = String(data:data!, encoding:String.Encoding(rawValue: big5)) {
-
-                    /* csv檔案的內容是混合格式：
-                     2016年07月19日大盤統計資訊
-                     "指數","收盤指數","漲跌(+/-)","漲跌點數","漲跌百分比(%)"
-                     寶島股價指數,10452.88,+,26.8,0.26
-                     發行量加權股價指數,9034.87,+,26.66,0.3
-                     "成交統計","成交金額(元)","成交股數(股)","成交筆數"
-                     "1.一般股票","86290700501","2396982245","807880"
-                     "2.台灣存託憑證","25070276","4935658","1405"
-                     "證券代號","證券名稱","成交股數","成交筆數","成交金額","開盤價","最高價","最低價","收盤價","漲跌(+/-)","漲跌價差","最後揭示買價","最後揭示買量","最後揭示賣價","最後揭示賣量","本益比"
-                     ="0050  ","元大台灣50      ","17045587","2165","1179010803","69.2","69.3","68.8","69.25","+","0.1","69.25","615","69.3","40","0.00"
-                     "1101  ","台泥            ","10196350","5055","362488555","35.55","35.75","35.4","35.6","+","0.1","35.55","122","35.6","152","25.25"
-                     "1102  ","亞泥            ","5021942","3083","144691768","28.7","29","28.55","28.9","+","0.2","28.85","106","28.9","147","27.01"
-
-                     "說明："
-                     */
-
-                    //去掉千分位逗號和雙引號
-                    var textString:String = ""
-                    var quoteCount:Int=0
-                    for e in downloadedData {
-                        if e == "\r\n" {
-                            quoteCount = 0
-                        } else if e == "\"" {
-                            quoteCount = quoteCount + 1
-                        }
-                        if e != "," || quoteCount % 2 == 0 {
-                            textString.append(e)
-                        }
-                    }
-                    textString = textString.replacingOccurrences(of: " ", with: "")   //去空白
-                    textString = textString.replacingOccurrences(of: "\"", with: "")  //去雙引號
-                    textString = textString.replacingOccurrences(of: "\r\n", with: "\n")  //去換行
-
-                    let lines:[String] = textString.components(separatedBy: CharacterSet.newlines) as [String]
-                    var stockListBegins:Bool = false
-                    var allStockCount:Int = 0
-                    for (index, lineText) in lines.enumerated() {
-                        var line:String = lineText
-                        if lineText.first == "=" {
-                            stockListBegins = true
-                        }
-                        if lineText != "" && lineText.contains(",") && lineText.contains(".") && index > 2 && stockListBegins {
-                            if lineText.first == "=" {
-                                line = lineText.replacingOccurrences(of: "=", with: "")   //去首列等號
-                            }
-
-                            let sId = line.components(separatedBy: ",")[0]
-                            let sName = line.components(separatedBy: ",")[1]
-                            let existing = (try? Stock.fetch(in: self.context, sId: [sId])) ?? []
-                            if existing.first == nil {
-                                let s = Stock(sId: sId, sName: sName, group: "", dateFirst: Date.distantFuture, dateStart: Date.distantFuture, simInvestAuto: 0, simInvestExceed: 0, simInvestUser: 0, simMoneyBase: 0, simMoneyLacked: false, simReversed: false)
-                                self.context.insert(s)
-                            }
-                            allStockCount += 1
-                        }   //if line != ""
-                    } //for
-                    try? self.context.save()
-                    defaults.setTimeStocksDownloaded()
-                    simLog.addLog("twseDailyMI(ALLBUT0999): \(allStockCount)筆")
-                }   //if let downloadedData
-            } else {  //if error == nil
-                defaults.remove("timeStocksDownloaded")
-                simLog.addLog("twseDailyMI(ALLBUT0999) error:\(String(describing: error))")
-            }
-        })
-        task.resume()
-    }
-
-    private func yahooHistory( _ stock:Stock, dateStart:Date, dateEnd:Date, group:DispatchGroup) {
-        group.enter()
-        let p1 = Int(dateStart.timeIntervalSince1970)
-        let p2 = Int(dateEnd.timeIntervalSince1970)
-        let url = URL(string: "https://query1.finance.yahoo.com/v7/finance/download/\(stock.sId).TW?period1=\(p1)&period2=\(p2)&interval=1d&events=history&includeAdjustedClose=true" )
-        let urlRequest = URLRequest(url: url!,timeoutInterval: 30)
-        let task = URLSession.shared.dataTask(with: urlRequest, completionHandler: {(data, response, error) in
-            if error == nil {
-                if let downloadedData = String(data:data!, encoding:.utf8) {
-                    
-                    /* csv檔案的內容：
-                     Date,Open,High,Low,Close,Adj Close,Volume
-                     2019-02-11,36.700001,36.950001,35.950001,36.450001,26.204914,12349555
-                     2019-02-12,36.450001,37.349998,36.250000,37.299999,26.816002,9301127
-                     */
-                    
-                    let lines:[String] = downloadedData.components(separatedBy: CharacterSet.newlines) as [String]
-                    
-                    if lines.count > 2 {
-                        var count:Int = 0
-                        for (index, line) in lines.enumerated() {
-                            if index < 2 {
-                                continue
-                            }
-                            
-                            let column = line.components(separatedBy: ",")
-                            guard column.count >= 7 else {
-                                simLog.addLog("\(stock.sId)\(stock.sName) yahoo 歷史價欄位不足：\(line)")
-                                continue
-                            }
-                            if let dt = twDateTime.dateFromString(column[0],format: "yyyy-MM-dd") {
-                                if let close = YahooValueParser.price(column[4]),
-                                   let open = YahooValueParser.price(column[1]),
-                                   let high = YahooValueParser.price(column[2]),
-                                   let low = YahooValueParser.price(column[3]),
-                                   let volume = YahooValueParser.volume(column[6]) {
-                                    let trade = try? Trade.ensureTrade(in: self.context, for: stock, on: dt)
-                                    if let trade {
-                                        trade.dateTime = twDateTime.time1330(dt)
-                                        trade.priceClose = close
-                                        
-                                        trade.priceOpen = open
-                                        trade.priceHigh = high
-                                        trade.priceLow  = low
-                                        // Yahoo historical CSV reports shares;
-                                        // Trade.volumeClose is stored in lots.
-                                        trade.volumeClose = volume / 1000
-                                        trade.dataSource   = "yahoo"
-                                        count += 1
-                                        
-                                        if stock.dateFirst > dt {
-                                            stock.dateFirst = dt
-                                        }
-                                    }
-                                } else {
-                                    simLog.addLog("\(stock.sId)\(stock.sName) yahoo 歷史價含無效數值：\(line)")
-                                }   //if let close
-                            }   //if let dt
-                       
-                        }   //for
-                        try? self.context.save()
-                        simLog.addLog("\(stock.sId)\(stock.sName) yahoo \(twDateTime.stringFromDate(dateStart)) \(count)筆")
-                    } else {  //if lines.count > 2
-                        simLog.addLog("\(stock.sId)\(stock.sName) yahoo \(twDateTime.stringFromDate(dateStart)) no data")
-                    } // if lines.count
-                }
-            }
-            group.leave()
-        })
-        task.resume()
-    }
-    
-    private func cnyesLegacy(_ stock:Stock, ymdStart:String, ymdEnd:String, cnyesGroup:DispatchGroup, action: simAction) {
-        cnyesGroup.enter()
-        let url = URL(string: "https://www.cnyes.com/twstock/ps_historyPrice.aspx?code=\(stock.sId)&ctl00$ContentPlaceHolder1$startText=\(ymdStart)&ctl00$ContentPlaceHolder1$endText=\(ymdEnd)")
-        let urlRequest = URLRequest(url: url!,timeoutInterval: 30)
-        let task = URLSession.shared.dataTask(with: urlRequest, completionHandler: {(data, response, error) in
-            if error == nil {
-                if let downloadedData = String(data:data!, encoding:.utf8) {
-
-                    let leading     = "<tr class=\'thbtm2\'>\r\n    <th>日期</th>\r\n    <th>開盤</th>\r\n    <th>最高</th>\r\n    <th>最低</th>\r\n    <th>收盤</th>\r\n    <th>漲跌</th>\r\n    <th>漲%</th>\r\n    <th>成交量</th>\r\n    <th>成交金額</th>\r\n    <th>本益比</th>\r\n    </tr>\r\n    "
-                    let trailing    = "\r\n</table>\r\n</div>\r\n  <!-- tab:end -->\r\n</div>\r\n<!-- bd3:end -->"
-                    if let findRange = downloadedData.range(of: leading+"(.+)"+trailing, options: .regularExpression) {
-                        let startIndex = downloadedData.index(findRange.lowerBound, offsetBy: leading.count)
-                        let endIndex = downloadedData.index(findRange.upperBound, offsetBy: 0-trailing.count)
-                        let textString = downloadedData[startIndex..<endIndex].replacingOccurrences(of: "</td></tr>", with: "\n").replacingOccurrences(of: "<tr><td class=\'cr\'>", with: "").replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "</td><td class=\'rt\'>", with: ",").replacingOccurrences(of: "</td><td class=\'rt r\'>", with: ",").replacingOccurrences(of: "</td><td class=\'rt g\'>", with: ",")
-                        //日期,開盤,最高,最低,收盤,漲跌,漲%,成交量,交金額,本益比
-                        //2017/06/22,217.00,218.00,216.50,218.00,2.50,1.16%,24228,5268473,15.83
-                        //2017/06/21,216.00,217.00,214.50,215.50,-1.00,-0.46%,44826,9673307,15.65
-                        //2017/06/20,215.00,218.00,214.50,216.50,3.50,1.64%,28684,6208332,15.72
-                        var lines:[String] = textString.components(separatedBy: CharacterSet.newlines) as [String]
-                        if lines.last == "" {
-                            lines.removeLast()
-                        }
-                        var tradesCount:Int = 0
-                        var firstDate:Date = Date.distantFuture
-                        for line in lines.reversed() {
-                            if let dt0 = twDateTime.dateFromString(line.components(separatedBy: ",")[0]) {
-                                let dateTime = twDateTime.time1330(dt0)
-                                if let close = Double(line.components(separatedBy: ",")[4]) {
-                                    if close > 0 {
-                                        if dt0 < firstDate {
-                                            firstDate = dt0
-                                        }
-                                        if let trade = try? Trade.ensureTrade(in: self.context, for: stock, on: dt0) {
-                                            if trade.dataSource != "TWSE" {
-                                                trade.dateTime = dateTime
-                                                trade.priceClose = close
-                                                if let open = Double(line.components(separatedBy: ",")[1]) {
-                                                    trade.priceOpen = open
-                                                }
-                                                if let high = Double(line.components(separatedBy: ",")[2]) {
-                                                    trade.priceHigh = high
-                                                }
-                                                if let low  = Double(line.components(separatedBy: ",")[3]) {
-                                                    trade.priceLow = low
-                                                }
-                                                if let volume  = Double(line.components(separatedBy: ",")[7]) {
-                                                    trade.volumeClose = volume
-                                                }
-                                                trade.dataSource = "cnyes"
-                                                tradesCount += 1
-                                            }
-                                        }
-                                    }
-                                }   //if let close
-                            }   //if let dt0
-                        }   //for
-                        if tradesCount > 0 {
-                            simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) cnyes \(ymdStart)~\(ymdEnd) 有效\(tradesCount)筆/全部\(lines.count)筆")
-                            try? self.context.save()
-                            if twDateTime.stringFromDate(stock.dateFirst) == ymdStart && firstDate > stock.dateFirst {
-                                DispatchQueue.main.async {
-                                    stock.dateFirst = firstDate
-//                                    stock.save()
-                                }
-                            }
-                        } else {
-                            simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) cnyes \(ymdStart)~\(ymdEnd) 全部\(lines.count)筆，但無有效交易？")
-                        }
-                    } else {  //if let findRange 有資料無交易故touch
-                        simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) cnyes \(ymdStart)~\(ymdEnd) 解析無交易資料。")
-                    }
-                } else {  //if let downloadedData 下無資料故touch
-                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))cnyes\(stock.sId)\(stock.sName) \(ymdStart)~\(ymdEnd) 下載無資料。")
-                }
-            } else {  //if error == nil 下載有失誤也要touch
-                simLog.addLog("(\(self.stockProgress)/\(self.stockCount))cnyes\(stock.sId)\(stock.sName) \(ymdStart)~\(ymdEnd) 下載有誤 \(String(describing: error))")
-            }
-            cnyesGroup.leave()
-        })
-        task.resume()
-     }
-     
-    private func cnyesRequest(_ stock:Stock, ymdStart:String, ymdEnd:String, cnyesGroup:DispatchGroup, action:simAction) {
-//        if let dtStart = twDateTime.dateFromString(ymdStart) {
-//            if let dtEnd = twDateTime.dateFromString(ymdEnd) {
-//                self.yahooHistory(stock, dateStart: dtStart, dateEnd: dtEnd, group: cnyesGroup)
-//            }
-//        }
-        self.cnyesLegacy(stock, ymdStart: ymdStart, ymdEnd: ymdEnd, cnyesGroup: cnyesGroup, action: action)
-        return
-    }
-
-    private func cnyesPrice(stock:Stock, cnyesGroup:DispatchGroup, action:simAction) -> Bool {
-        var allTrades:Bool = false      //應重頭更新全部的技術值
-        if stock.trades.count == 0 {    //資料庫是空的
-            let ymdS = twDateTime.stringFromDate(stock.dateFirst)
-            let ymdE = twDateTime.stringFromDate()  //今天
-            cnyesRequest(stock, ymdStart: ymdS, ymdEnd: ymdE, cnyesGroup: cnyesGroup, action:action)
-            allTrades = true
-        } else {
-            if let firstTrade = try? stock.firstTrade(in: context) {
-                if firstTrade.stock.dateFirst < firstTrade.date  {    //起日在首日之前
-                    let ymdS = twDateTime.stringFromDate(stock.dateFirst)
-                    let ymdE = twDateTime.stringFromDate(firstTrade.dateTime)
-                    cnyesRequest(stock, ymdStart: ymdS, ymdEnd: ymdE, cnyesGroup: cnyesGroup, action:action)
-                    allTrades = true
-                }
-            }
-            if let lastTrade = try? stock.lastTrade(in: context) {
-                if lastTrade.dateTime < twDateTime.startOfDay()  {    //末日在今天之前
-                    let ymdS = twDateTime.stringFromDate(lastTrade.dateTime)
-                    let ymdE = twDateTime.stringFromDate(twDateTime.startOfDay())
-                    cnyesRequest(stock, ymdStart: ymdS, ymdEnd: ymdE, cnyesGroup: cnyesGroup, action:action)
-                }
-            }
-        }
-        return allTrades
-    }
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    private func yahooRequest(_ stock:Stock) { //, allGroup:DispatchGroup, twseGroup:DispatchGroup) {
-        if self.isOffDay {
-            self.runP10([stock])
-            allGroup.leave()
-            return
-        }
-        let url = URL(string: "https://tw.stock.yahoo.com/q/q?s=" + stock.sId)
-        var urlRequest = URLRequest(url: url!,timeoutInterval: 30)
-        let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/605.1.12 (KHTML, like Gecko) Version/11.1 Safari/605.1.12"
-        urlRequest.addValue(userAgent, forHTTPHeaderField: "User-Agent")
-//        urlRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        
-        let task = URLSession.shared.dataTask(with: urlRequest, completionHandler: {(data, response, error) in
-            if error == nil {
-                let big5 = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.dosChineseTrad.rawValue))
-                if let downloadedData = String(data:data!, encoding:String.Encoding(rawValue: big5)) {
-                    
-                    /* sample data
-                     <td width=160 align=right><font color=#3333FF class=tt>　資料日期: 106/04/25</font></td>\n\t</tr>\n    </table>\n<table border=0 cellSpacing=0 cellpadding=\"0\" width=\"750\">\n  <tr>\n    <td>\n      <table border=2 width=\"750\">\n        <tr bgcolor=#fff0c1>\n          <th align=center >股票<br>代號</th>\n          <th align=center width=\"55\">時間</th>\n          <th align=center width=\"55\">成交</th>\n\n          <th align=center width=\"55\">買進</th>\n          <th align=center width=\"55\">賣出</th>\n          <th align=center width=\"55\">漲跌</th>\n          <th align=center width=\"55\">張數</th>\n          <th align=center width=\"55\">昨收</th>\n          <th align=center width=\"55\">開盤</th>\n\n          <th align=center width=\"55\">最高</th>\n          <th align=center width=\"55\">最低</th>\n          <th align=center>個股資料</th>\n        </tr>\n        <tr>\n          <td align=center width=105><a\n\t  href=\"/q/bc?s=2330\">2330台積電</a><br><a href=\"/pf/pfsel?stocklist=2330;\"><font size=-1>加到投資組合</font><br></a></td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>13:11</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap><b>191.0</b></td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>190.5</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>191.0</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap><font color=#ff0000>△1.0\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>23,282</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>190.0</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>190.5</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>191.0</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>189.5</td>\n          <td align=center width=137 class=\"tt\">
-                     */
-
-                    //取日期 -> yDate
-                    let leading = "<td width=160 align=right><font color=#3333FF class=tt>　資料日期: "
-                    let trailing = "</font></td>\n\t</tr>\n    </table>\n<table border=0 cellSpacing=0 cellpadding=\"0\" width=\"750\">\n  <tr>\n    <td>\n      <table border=2 width=\"750\">\n        <tr bgcolor=#fff0c1>\n          <th align=center >股票<br>代號</th>"
-                    if let yDateRange = downloadedData.range(of: leading+"(.+)"+trailing, options: .regularExpression) {
-                        let startIndex = downloadedData.index(yDateRange.lowerBound, offsetBy: leading.count)
-                        let endIndex = downloadedData.index(yDateRange.upperBound, offsetBy: 0-trailing.count)
-                        let yDate = downloadedData[startIndex..<endIndex]
-
-                        let leading = "<td align=\"center\" bgcolor=\"#FFFfff\" nowrap>"
-                        let trailing = "</td>"
-                        let yColumn:[String] = self.matches(for: leading, with: trailing, in: downloadedData)
-                        if yColumn.count >= 9 {
-                            let yTime = yColumn[0]
-                            if let day = twDateTime.dateFromROCString(String(yDate)) {
-                                if let dt1 = twDateTime.strictDateFromString(twDateTime.stringFromDate(day) + " " + yTime, format: "yyyy/MM/dd HH:mm") {
-                                    if !twDateTime.isDateInToday(dt1) {
-                                        simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 非今日資料，略過")
-                                    } else {
-                                        if let close = YahooValueParser.price(yColumn[1], strippingHTML: true),
-                                           let open = YahooValueParser.price(yColumn[6], strippingHTML: true),
-                                           let high = YahooValueParser.price(yColumn[7], strippingHTML: true),
-                                           let low = YahooValueParser.price(yColumn[8], strippingHTML: true),
-                                           let volume = YahooValueParser.volume(yColumn[4], strippingHTML: true) {
-                                            if let trade = try? Trade.ensureTrade(in: self.context, for: stock, on: dt1) {
-                                                let hasAuthoritativeTWSEPrice = trade.dataSource == "TWSE"
-                                                    && trade.priceClose.isFinite
-                                                    && trade.priceClose > 0
-                                                if (dt1 > trade.dateTime || trade.priceClose != close)
-                                                    && !hasAuthoritativeTWSEPrice {
-                                                    self.timeLastTrade = dt1
-                                                    trade.dateTime = dt1
-                                                    trade.priceClose = close
-                                                    trade.priceOpen = open
-                                                    trade.priceHigh = high
-                                                    trade.priceLow  = low
-                                                    trade.volumeClose = volume
-                                                    trade.dataSource   = "yahoo"
-                                                    try? self.context.save() //由simTechnical執行trade.objectWillChange.send()
-                                                    let sName:String? = stock.sName
-                                                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(sName ?? "????") yahoo 成交價 \(String(format:"%.2f ",close))" + twDateTime.stringFromDate(dt1, format: "HH:mm:ss"))
-                                                    self.technicalUpdate(stock: stock, action: .realtime)
-                                                } else {
-                                                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 未更新 \(String(format:"%.2f",close))")
-                                                }
-                                            }
-                                        } else {
-                                            simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 行情含無效數值：\(yColumn.prefix(9))")
-                                        }
-                                    }
-                                }   //if let dt0
-                            }   //if let dt
-                        }   //if yColumn.count >= 9
-                    } else {  //取quoteTime: if let yDateRange
-                        simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：解析無交易資料。")
-                    }
-                }  else { //if let downloadedData =
-                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：下載無資料。")
-                }   //if let downloadedData
-            } else {
-                simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：下載有誤 \(String(describing: error))")
-            }   //if error == nil
-            self.runP10([stock])
-            self.progressNotify(self.stockAction == "查詢盤中價" ? 1 : 0)
-            self.allGroup.leave()
-        })  //let task =
-        task.resume()
-    }
-    
-    private func matches(for leading: String, with trailing: String, in text: String) -> [String] {
-        do {    //依頭尾正規式切割欄位
-            let regex = try NSRegularExpression(pattern: leading+"([0-9|,.%]+?)"+trailing)
-            let nsString = text as NSString
-            let results = regex.matches(in: text, range: NSRange(location: 0, length: nsString.length))
-            return results.map {nsString.substring(with: $0.range).replacingOccurrences(of: leading, with: "").replacingOccurrences(of: trailing, with: "")}
-        } catch let error {
-            simLog.addLog("(\(self.stockProgress)/\(self.stockCount))yahoo matches：正規式切割欄位失敗 \( error.localizedDescription)\n\(leading)\n\(trailing)\n\(text)")
-            return []
-        }
-    }
-    
-    private func yahooQuote(
-        _ stock: Stock,
-        participatesInLegacyGroup: Bool = true,
-        forceSimulationRefresh: Bool = false,
-        completion: ((YahooQuoteResult) -> Void)? = nil
-    ) { //, allGroup:DispatchGroup, twseGroup:DispatchGroup) {
-        var didSucceed = false
-        var didUpdate = false
-        let url = URL(string: "https://tw.stock.yahoo.com/quote/" + stock.sId)
-        let urlRequest = URLRequest(url: url!,timeoutInterval: 30)
-        let task = URLSession.shared.dataTask(with: urlRequest, completionHandler: {(data, response, error) in
-            Task { @MainActor in
-            if error == nil {
-                if let downloadedData = String(data:data!, encoding:.utf8) {
-                    
-                    /* sample data
-                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">開盤</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-up)\">295.0</span></li>
-                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">最高</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-up)\">296.5</span></li>
-                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">最低</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-down)\">289.0</span></li>
-                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">均價</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-up)\">292.9</span></li>
-                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">成交</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px)\">1.02</span></li>
-                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">昨收</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c)\">290.5</span></li>
-                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">漲跌</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-down)\"><span class=\"Mend(4px) Bds(s)\" style=\"border-color:#00ab5e transparent transparent transparent;border-width:7px 5px 0 5px\"></span>0.34%</span></li>
-                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">漲跌</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-down)\"><span class=\"Mend(4px) Bds(s)\" style=\"border-color:#00ab5e transparent transparent transparent;border-width:7px 5px 0 5px\"></span>1.0</span></li>
-                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">總量</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px)\">348</span></li>
-                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">昨量</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px)\">1,340</span></li>
-                     */
-
-                    //取日期 -> yDate
-                    let leading = "<time datatime=\""
-                    let trailing = "\">"
-                    if let yDateRange = downloadedData.range(of: leading+"(.+?)"+trailing, options: .regularExpression) {
-                        let startIndex = downloadedData.index(yDateRange.lowerBound, offsetBy: leading.count)
-                        let endIndex = downloadedData.index(yDateRange.upperBound, offsetBy: 0-trailing.count)
-                        let yDate = String(downloadedData[startIndex..<endIndex])
-
-                        if let dt = twDateTime.strictDateFromString(yDate, format: "yyyy/MM/dd HH:mm")
-                            ?? twDateTime.dateFromInternetTimestamp(yDate) {
-                            if dt > twDateTime.now().addingTimeInterval(twDateTime.quoteFutureTolerance) {
-                                simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 日期在未來，略過")
-                            } else {
-                                let rawValues = [
-                                    "成交": YahooValueParser.labeledValue("成交", inHTML: downloadedData),
-                                    "開盤": YahooValueParser.labeledValue("開盤", inHTML: downloadedData),
-                                    "最高": YahooValueParser.labeledValue("最高", inHTML: downloadedData),
-                                    "最低": YahooValueParser.labeledValue("最低", inHTML: downloadedData),
-                                    "總量": YahooValueParser.labeledValue("總量", inHTML: downloadedData)
-                                ]
-                                if let closeRaw = rawValues["成交"] ?? nil,
-                                   let openRaw = rawValues["開盤"] ?? nil,
-                                   let highRaw = rawValues["最高"] ?? nil,
-                                   let lowRaw = rawValues["最低"] ?? nil,
-                                   let volumeRaw = rawValues["總量"] ?? nil,
-                                   let close = YahooValueParser.price(closeRaw),
-                                   let open = YahooValueParser.price(openRaw),
-                                   let high = YahooValueParser.price(highRaw),
-                                   let low = YahooValueParser.price(lowRaw),
-                                   let volume = YahooValueParser.volume(volumeRaw) {
-                                            if let trade = try? Trade.ensureTrade(in: self.context, for: stock, on: dt) {
-                                                let hasAuthoritativeTWSEPrice = trade.dataSource == "TWSE"
-                                                    && trade.priceClose.isFinite
-                                                    && trade.priceClose > 0
-                                                if (dt > trade.dateTime || trade.priceClose != close)
-                                                    && !hasAuthoritativeTWSEPrice {
-                                                    self.timeLastTrade = dt
-                                                    trade.dateTime = dt
-                                                    trade.priceClose = close
-                                                    trade.priceOpen = open
-                                                    trade.priceHigh = high
-                                                    trade.priceLow  = low
-                                                    trade.volumeClose = volume
-                                                    trade.dataSource   = "yahoo"
-                                                    do {
-                                                        // Raw input and downstream responsibility are one save,
-                                                        // including this legacy realtime entry point.
-                                                        try self.persistDirtyState(for: stock, plan: RecalculationPlan(
-                                                            technical: .from(twDateTime.startOfDay(dt)), simulation: .none))
-                                                        didUpdate = true
-                                                        didSucceed = true
-                                                        simLog.addLog("\(stock.sId)\(stock.sName) yahoo 成交價 \(close)")
-                                                        self.technicalUpdate(stock: stock, action: .realtime)
-                                                    } catch {
-                                                        simLog.addLog("\(stock.sId) Yahoo 保存失敗，保留重算責任：\(error)")
-                                                    }
-                                                } else {
-                                                    didSucceed = true
-                                                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 未更新 \(String(format:"%.2f",close))")
-                                                }
-                                            }
-                                } else {
-                                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 行情含無效數值：\(rawValues)")
-                                }
-                            }
-                        }   //if let dt
-                    } else {  //取quoteTime: if let yDateRange
-                        simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：解析無交易資料。")
-                    }
-                }  else {//if let downloadedData
-                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：下載無資料。")
-                }
-            } else {
-                simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：下載有誤 \(String(describing: error))")
-            }   //if error == nil
-            if didSucceed {
-                simLog.markYahooRecovered(stockID: stock.sId)
-            }
-            if forceSimulationRefresh && !didUpdate {
-                self.refreshSameDayMarketSimulation(for: stock, asOf: twDateTime.now())
-            }
-            self.runP10([stock])
-            if participatesInLegacyGroup {
-                self.progressNotify(self.stockAction == "查詢盤中價" ? 1 : 0)
-                self.allGroup.leave()
-            }
-            completion?(YahooQuoteResult(succeeded: didSucceed, updated: didUpdate))
-            }
-        })  //let task =
-        task.resume()
-    }
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    @MainActor
-    func twseRequestAsync(
-        stock: Stock,
-        dateStart: Date,
-        recalculate: Bool = true,
-        clock: @escaping () -> Date = twDateTime.now
-    ) async -> Bool {
-        guard !Task.isCancelled else { return false }
-        let cancellation = PriceRequestCancellation()
-        let errorCountBeforeRequest = errorTWSE
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                let group = DispatchGroup()
-                group.enter()
-
-                self.twseRequest(
-                    stock: stock,
-                    dateStart: dateStart,
-                    stockGroup: group,
-                    recalculate: recalculate,
-                    clock: clock,
-                    permitsSave: { !cancellation.isCancelled },
-                    startRequest: { cancellation.start($0) }
-                )
-
-                group.notify(queue: .main) {
-                    continuation.resume()
-                }
-            }
-        } onCancel: { cancellation.cancel() }
-        return !Task.isCancelled && errorTWSE == errorCountBeforeRequest
-    }
-
-    func twseRequest(
-        stock: Stock,
-        dateStart: Date,
-        stockGroup: DispatchGroup,
-        recalculate: Bool = true,
-        clock: @escaping () -> Date = twDateTime.now,
-        permitsSave: @escaping @Sendable () -> Bool = { true },
-        startRequest: (URLSessionDataTask) -> Void = { $0.resume() }
-    ) {
-        // A response cannot certify days which were still in the future when
-        // requested, even if the callback is applied after midnight/month-end.
-        let requestedAt = clock()
-        let sId = stock.sId
-        let sName = stock.sName
-        let dateStartText = twDateTime.stringFromDate(dateStart)
-        let ymdStart = twDateTime.stringFromDate(dateStart, format: "yyyyMMdd")
-
-        guard let url = URL(string: "https://www.twse.com.tw/exchangeReport/STOCK_DAY?&date=\(ymdStart)&stockNo=\(sId)") else {
-            simLog.addLog("\(sId)\(sName) TWSE \(dateStartText) invalid url")
-            errorTWSE += 1
-            stockGroup.leave()
-            return
-        }
-
-        let request = URLRequest(url: url, timeoutInterval: 30)
-
-        let task = priceSession.dataTask(with: request) { [weak self] data, response, error in
-            guard let self else {
-                Task { @MainActor in stockGroup.leave() }
-                return
-            }
-
-            do {
-                if let error {
-                    throw Technical.requestError.error(msg: "\(error)")
-                }
-
-                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    throw Technical.requestError.error(msg: "invalid HTTP response")
-                }
-                guard let jsonData = data else {
-                    throw Technical.requestError.error(msg: "no data")
-                }
-
-                if recalculate, let jsonString = String(data: jsonData, encoding: .utf8) {
-                    simLog.addLog("TWSE RAW \(sId): \(jsonString.prefix(200))")
-                }
-
-                guard let jroot = try JSONSerialization.jsonObject(
-                    with: jsonData,
-                    options: .allowFragments
-                ) as? [String: Any] else {
-                    throw Technical.requestError.error(msg: "invalid jroot")
-                }
-
-                guard let stat = jroot["stat"] as? String else {
-                    throw Technical.requestError.error(msg: "no stat")
-                }
-
-                guard stat == "OK" else {
-                    throw Technical.requestError.error(msg: "stat is not OK: \(stat)")
-                }
-
-                guard let jdata = jroot["data"] as? [[String]] else {
-                    throw Technical.requestError.error(msg: "缺少月行情資料，保留未確認狀態")
-                }
-
-                let parsed = try TWSEMonthlyResponse(rows: jdata, month: dateStart)
-                let records = parsed.prices
-
-                if recalculate {
-                    for r in records.prefix(3) {
-                        simLog.addLog("PARSE \(sId): close=\(r.close) open=\(r.open)")
-                    }
-                }
-
-                // ✅ 關鍵：回 MainActor 寫 SwiftData
-                Task { @MainActor in
-                    guard permitsSave() else { stockGroup.leave(); return }
-                    // Use request time, not callback time, for full-month
-                    // evidence. A new-month request can certify the prior month.
-                    let month = twDateTime.monthRange(containing: dateStart)
-                    let confirmedThrough = month.upperBound <= requestedAt
-                        ? twDateTime.endOfDay(twDateTime.addDays(-1, to: month.upperBound))
-                        : twDateTime.endOfDay(parsed.lastDate)
-                    var count = 0
-                    var rowFailed = false
-                    let previousCoverage = stock.twseHistoryCoverage
-                    let previousFirstDate = try? Trade.first(in: self.context, for: stock)?.dateTime
-                    let previousLastDate = try? Trade.last(in: self.context, for: stock)?.dateTime
-                    var changes = TradeChangeSet(
-                        previousFirstDate: previousFirstDate ?? nil,
-                        previousLastDate: previousLastDate ?? nil
-                    )
-
-                    for record in records {
-                        do {
-                            let existing = try Trade.fetch(in: self.context, for: stock, on: record.date)
-                            let trade = existing ?? Trade(
-                                stock: stock,
-                                dateTime: twDateTime.time1330(record.date)
-                            )
-                            if existing == nil {
-                                self.context.insert(trade)
-                            }
-                            if recalculate {
-                                simLog.addLog("BEFORE \(sId): old=\(trade.priceClose) new=\(record.close)")
-                            }
-
-                            let epsilon = 0.0001
-
-                            if trade.dataSource == "TWSE",
-                               abs(trade.priceClose - record.close) < epsilon,
-                               abs(trade.priceOpen - record.open) < epsilon,
-                               abs(trade.priceHigh - record.high) < epsilon,
-                               abs(trade.priceLow - record.low) < epsilon,
-                               abs(trade.volumeClose - record.volume) < epsilon {
-                                continue
-                            }
-
-                            if existing == nil {
-                                changes.insertedDates.insert(record.date)
-                            } else {
-                                changes.modifiedDates.insert(record.date)
-                            }
-
-                            trade.dateTime = twDateTime.time1330(record.date)
-                            trade.priceOpen = record.open
-                            trade.priceHigh = record.high
-                            trade.priceLow = record.low
-                            trade.priceClose = record.close
-                            trade.volumeClose = record.volume
-                            trade.dataSource = "TWSE"
-
-                            if recalculate {
-                                simLog.addLog("AFTER \(sId): now=\(trade.priceClose)")
-                            }
-
-                            if stock.dateFirst > record.date {
-                                stock.dateFirst = record.date
-                            }
-
-                            count += 1
-                        } catch {
-                            rowFailed = true
-                            simLog.addLog("\(sId)\(sName) TWSE trade save error: \(error)")
-                        }
-                    }
-
-                    simLog.addLog("COUNT \(sId): \(count)")
-                    if rowFailed { self.errorTWSE += 1 }
-                    if count > 0 || !rowFailed {
-                        if count > 0 { self.officialPriceRevision += 1 }
-                        do {
-                            if !rowFailed { try stock.confirmHistoryMonth(dateStart, through: confirmedThrough, noPriceDays: parsed.noPriceDays) }
-                        } catch { self.errorTWSE += 1 }
-                        if recalculate {
-                            var sourceSaved = false
-                            do {
-                                let plan = try self.recalculationPlan(stock: stock, changes: changes)
-                                // Save raw prices together with recovery markers first. If the
-                                // app exits during recalculation, the next run resumes safely.
-                                try self.persistDirtyState(for: stock, plan: plan)
-                                sourceSaved = true
-                                simLog.addLog("RAW SAVE OK \(sId)")
-                                let trace = try self.recalculate(stock: stock, plan: plan)
-                                simLog.addLog("RECALC OK \(sId): 技術\(trace.technicalDates.count)筆/模擬\(trace.simulationDates.count)筆")
-                            } catch {
-                                if !sourceSaved { stock.twseHistoryCoverage = previousCoverage }
-                                simLog.addLog("SAVE/RECALC ERROR \(sId): \(error)")
-                                self.errorTWSE += 1
-                            }
-                        } else {
-                            do {
-                                let plan = try self.recalculationPlan(stock: stock, changes: changes)
-                                try self.persistDirtyState(for: stock, plan: plan)
-                                simLog.addLog("RAW SAVE OK \(sId): 已標記延後統一重算")
-                            } catch {
-                                stock.twseHistoryCoverage = previousCoverage
-                                simLog.addLog("RAW SAVE ERROR \(sId): \(error)")
-                                self.errorTWSE += 1
-                            }
-                        }
-                        if let lastRecord = records.last,
-                           let readback = try? Trade.fetch(in: self.context, for: stock, on: lastRecord.date) {
-                            simLog.addLog("READBACK UPDATED \(sId): date=\(twDateTime.stringFromDate(readback.dateTime)) close=\(readback.priceClose)")
-                        }
-                    }
-
-                    simLog.addLog("\(sId)\(sName) TWSE \(dateStartText) \(count)筆")
-                    stockGroup.leave()
-                }
-
-            } catch Technical.requestError.warning(let msg) {
-                Task { @MainActor in
-                    simLog.addLog("\(sId)\(sName) TWSE \(dateStartText) \(msg)")
-                    stockGroup.leave()
-                }
-
-            } catch Technical.requestError.error(let msg) {
-                Task { @MainActor in
-                    simLog.addLog("\(sId)\(sName) TWSE \(dateStartText) 下載或解析失敗：\(msg)")
-                    self.errorTWSE += 1
-                    stockGroup.leave()
-                }
-
-            } catch {
-                Task { @MainActor in
-                    simLog.addLog("\(sId)\(sName) TWSE \(dateStartText) \(error)")
-                    self.errorTWSE += 1
-                    stockGroup.leave()
-                }
-            }
-        }
-
-        startRequest(task)
-    }
-
-    enum requestError: Error {
-        case error(msg:String)
-        case warning(msg:String)
-    }
-
-    /*
-    func twseRequest(stock:Stock, dateStart:Date, stockGroup:DispatchGroup) {
-        let ymdStart = twDateTime.stringFromDate(dateStart, format: "yyyyMMdd")
-        guard let url = URL(string: "https://www.twse.com.tw/exchangeReport/STOCK_DAY?&date=\(ymdStart)&stockNo=\(stock.sId)") else {return}
-        let request = URLRequest(url: url,timeoutInterval: 30)
-        let task = URLSession.shared.dataTask(with: request, completionHandler: {(data, response, error) in
-            do {
-                guard let jsonData = data else { throw technical.requestError.error(msg:"no data") }
-                guard let jroot = try JSONSerialization.jsonObject(with: jsonData, options: .allowFragments) as? [String:Any] else {throw technical.requestError.error(msg: "invalid jroot") }
-                guard let stat = jroot["stat"] as? String else {throw technical.requestError.error(msg:"no rtmessage") }
-                if stat != "OK" {
-                    throw technical.requestError.error(msg:"stat is not OK")
-                }
-                guard let jdata = jroot["data"] as? [[String]] else {throw technical.requestError.warning(msg:"沒有交易資料？")}
-
-                /*
-                 "date": "20201210"
-                 "title": "109年12月 2330 台積電           各日成交資訊"
-                 "data": [[109/12/01, 38,341,265, 18,719,729,411, 489.50, 490.00, 483.50, 490.00, +9.50, 24,827], [109/12/02, 60,208,035, 29,970,556,095, 499.50, 500.00, 493.50, 499.00, +9.00, 35,624],
-                 ..... [109/12/10, 43,991,133, 22,516,917,355, 511.00, 515.00, 510.00, 512.00, -8.00, 49,079]]
-                 "stat": "OK"
-                 "notes": ["符號說明:+/-/X表示漲/跌/不比價", "當日統計資訊含一般、零股、盤後定價、鉅額交易，不含拍賣、標購。", "ETF證券代號第六碼為K、M、S、C者，表示該ETF以外幣交易。"]
-                 "fields": [日期,成交股數,成交金額,開盤價,最高價,最低價,收盤價,漲跌價差,成交筆數]
-                 */
-                
-                var count:Int = 0
-                for element in jdata {
-                    let dt0 = element[0]
-                    let ymd0 = dt0.components(separatedBy: "/")
-                    if let y0 =  Int(ymd0[0]) {
-                        let sy0 = String(y0 + 1911)
-                        let sdate0 = String(sy0) + "/" + ymd0 [1] + "/" + ymd0[2]
-                        if let dt = twDateTime.dateFromString(sdate0) {
-                            if let close = Double(element[6].replacingOccurrences(of: ",", with: "")), close > 0 {
-                                if let trade = try? Trade.ensureTrade(in: self.context, for: stock, on: dt) {
-                                    if trade.dataSource == "TWSE" {
-                                        continue
-                                    }
-                                    trade.dateTime = twDateTime.time1330(dt)
-                                    trade.priceClose = close
-
-                                    trade.priceOpen = Double(element[3].replacingOccurrences(of: ",", with: "")) ?? 0
-                                    trade.priceHigh = Double(element[4].replacingOccurrences(of: ",", with: "")) ?? 0
-                                    trade.priceLow  = Double(element[5].replacingOccurrences(of: ",", with: "")) ?? 0
-                                    trade.volumeClose = (Double(element[1].replacingOccurrences(of: ",", with: "")) ?? 0) / 1000
-                                    trade.dataSource   = "TWSE"
-                                    count += 1
-                                    try? self.context.save()
-                                    if stock.dateFirst > dt {
-                                        DispatchQueue.main.async {
-                                            stock.dateFirst = dt
-//                                            stock.save()
-                                        }
-                                    }
-                                }
-                            }   //if let close
-                        }   //if let dt
-                    }   //if let dt0
-                }   //for
-                simLog.addLog("\(stock.sId)\(stock.sName) TWSE \(twDateTime.stringFromDate(dateStart)) \(count)筆")
-                if count > 0 {
-                    self.technicalUpdate(stock: stock, action: .newTrades)
-                }
-            } catch technical.requestError.warning(let msg) {
-                simLog.addLog("\(stock.sId)\(stock.sName) TWSE \(twDateTime.stringFromDate(dateStart)) \(msg)")
-            } catch technical.requestError.error(let msg) {
-                simLog.addLog("\(stock.sId)\(stock.sName) TWSE \(twDateTime.stringFromDate(dateStart)) \(msg)")
-                self.errorTWSE += 1
-            } catch {
-                simLog.addLog("\(stock.sId)\(stock.sName) TWSE \(twDateTime.stringFromDate(dateStart)) \(error)")
-                self.errorTWSE += 1
-            }
-            stockGroup.leave()
-        })
-        task.resume()
-    }
-    */
 
 
-    
-    
-    
 
 
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
 
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
+
+
+
+
+
+
+
+
+
+
+
+
+
     private func tUpdate(
         _ trades: [Trade],
         index: Int,
@@ -3505,7 +1645,7 @@ class Technical {
 
             let maxDouble:Double = Double.greatestFiniteMagnitude
             let minDouble:Double = Double.leastNormalMagnitude
-            
+
             var sum60:Double = 0
             var sum20:Double = 0
             //高低價本是下載股價無須置疑，但是五檔試算時，高低界線需要隨試算價而調整
@@ -3545,7 +1685,7 @@ class Technical {
             trade.tMa20 = sum20 / d20.thisCount
             trade.tMa60Diff    = round(10000 * (trade.priceClose - trade.tMa60) / trade.priceClose) / 100
             trade.tMa20Diff    = round(10000 * (trade.priceClose - trade.tMa20) / trade.priceClose) / 100
-            
+
             //9天最高價最低價  <-- 要先提供9天高低價計算RSV，然後才能算K,D,J
             var kdRSV:Double = 50
             if trade.tHighMax9 != trade.tLowMin9 {
@@ -3556,7 +1696,7 @@ class Technical {
             trade.tKdK = ((2 * prev.tKdK / 3) + (kdRSV / 3))
             trade.tKdD = ((2 * prev.tKdD / 3) + (trade.tKdK / 3))
             trade.tKdJ = ((3 * trade.tKdK) - (2 * trade.tKdD))
-            
+
             //MACD
             let doubleDI:Double = 2 * demandIndex
             trade.tOscEma12 = ((11 * prev.tOscEma12) + doubleDI) / 13
@@ -3565,7 +1705,7 @@ class Technical {
             let doubleDif:Double = 2 * dif
             trade.tOscMacd9 = ((8 * prev.tOscMacd9) + doubleDif) / 10
             trade.tOsc = dif - trade.tOscMacd9
-            
+
             //半年、1年、1年半內的最高價、最低價到今天跌或漲了多少
             func priceHighAndLow (_ dIndex:(prevIndex:Int,prevCount:Double,thisIndex:Int,thisCount:Double)) -> (highDiff:Double, lowDiff:Double) {
                 var high:Double = minDouble
@@ -3852,7 +1992,7 @@ class Technical {
         let standardDeviation = sqrt(variance)
         return standardDeviation == 0 ? 0 : (current - average) / standardDeviation
     }
-    
+
     func tradeIndex(_ count:Double, index:Int) ->  (prevIndex:Int,prevCount:Double,thisIndex:Int,thisCount:Double) {
         let cnt:Double = (count < 1 ? 1 : round(count)) //count最小是1
         var prevIndex:Int = 0       //前第幾筆的Index不包含自己
@@ -3872,33 +2012,33 @@ class Technical {
         }
         return (prevIndex,prevCount,thisIndex,thisCount)
     }
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
     @discardableResult
     private func simUpdate(
@@ -3991,10 +2131,10 @@ class Technical {
 //        if twDateTime.stringFromDate(trade.dateTime) == "2021/06/24" && trade.stock.sId == "1590" {
 //            NSLog("\(trade.stock.sId)\(trade.stock.sName) tracking... ")
 //        }
-        
+
         let ma20d = trade.tMa20DiffMax9 - trade.tMa20DiffMin9
         let ma60d = trade.tMa60DiffMax9 - trade.tMa60DiffMin9
-        
+
         let min9s:Int = (trade.tMa60Diff == trade.tMa60DiffMin9 ? 1 : 0) + (trade.tMa20Diff == trade.tMa20DiffMin9 ? 1 : 0) + (trade.tKdK == trade.tKdKMin9 ? 1 : 0) + (trade.tOsc == trade.tOscMin9 ? 1 : 0)
 
         // 決策前趨勢只作當日規則輸入；買賣完成後仍由
@@ -4013,11 +2153,11 @@ class Technical {
         )
 #if DEBUG
         let gradeActivationPassed = trade.gradeActivationPassed
-        let pendingGradeDecision = InternalBacktestDecisionRecorder.makeGradePending(
+        let pendingGradeDecision = researchOnMain(fallback: nil) { InternalBacktestDecisionRecorder.makeGradePending(
             trade: trade,
             grade: decisionGrade,
             activationPassed: gradeActivationPassed
-        )
+        ) }
         var pendingHDecision: InternalBacktestDecisionRecorder.PendingEvent?
         var pendingLDecision: InternalBacktestDecisionRecorder.PendingEvent?
         var pendingSellDecision: InternalBacktestDecisionRecorder.PendingEvent?
@@ -4029,7 +2169,7 @@ class Technical {
         //0.84=0.7995 0.85=0.8023 [1=0.8413] 1.04=0.8508 1.3=0.9032 1.45=0.9265 [1.5=0.9332]
         //1.55=0.9394 1.65=0.9505 [2=0.9772] [2.5=0.9938] [3=0.9987] [3.5=0.9998] [4=0.99997]
         //-0.84=0.2005 -0.85=0.1977 -0.67=0.2514 -0.68=0.2483
-        
+
         //== 高買 ==================================================
         let gradeLowCompatibilityBoundary: Trade.Grade? = Self.internalBacktestUseScoreGradeAllCompatibility ? .fine : nil
         let gradeThreeValueHighCompatibilityBoundary: Trade.Grade? =
@@ -4219,17 +2359,17 @@ class Technical {
             && decisionGrade == .damn
         addH("H-N12", hN12LossReentryPenaltyApplies ? -1 : 0) // H-N12：虧損完整賣出後，空手且 exact damn 時降低 H 買意願
 #if DEBUG
-        if let marketVote = InternalMarketVoteResearch.contribution(for: .hBuy, date: trade.dateTime) {
+        if let marketVote = researchOnMain(fallback: nil, { InternalMarketVoteResearch.contribution(for: .hBuy, date: trade.dateTime) }) {
             addH(InternalMarketVoteResearch.ruleID, marketVote)
         }
-        InternalBacktestReport.recordHN09Diagnostic(
+        researchOnMain(fallback: ()) { InternalBacktestReport.recordHN09Diagnostic(
             trade: trade,
             grade: hn09DecisionGrade,
             highThreshold: hn09HighThreshold,
             lowThreshold: hn09LowThreshold,
             currentTrigger: hn09Triggered,
             wantHWithoutHN09: wantH + (hn09Triggered ? 1 : 0)
-        )
+        ) }
 #endif
 //        wantH += (trade.tLowDiff125 > 200 && trade.tHighDiff125 > -15 && decisionGrade >= .high ? -1 : 0)
 //        wantH += (trade.tLowDiffZ125 > 3.5 && trade.tHighDiffZ125 > 1.5 ? -1 : 0)
@@ -4277,7 +2417,7 @@ class Technical {
 //            }
         }
 #if DEBUG
-        pendingHDecision = InternalBacktestDecisionRecorder.makePending(
+        pendingHDecision = researchOnMain(fallback: nil) { InternalBacktestDecisionRecorder.makePending(
             trade: trade,
             grade: decisionGrade,
             phase: .hBuy,
@@ -4286,7 +2426,7 @@ class Technical {
             plannedAction: qualifiedH ? "H" : "NONE",
             votes: hVotes,
             passedGateIDs: hEntryDeferred ? ["H-E01"] : (hIncrementalDeferred ? ["H-E02"] : (qualifiedH ? ["H-T01"] : []))
-        )
+        ) }
 #endif
 
         var lWantForAdd = Double.infinity
@@ -4347,13 +2487,13 @@ class Technical {
                 upperFrom: gradeThreeValueHighCompatibilityBoundary ?? .high
             ) ? 1.0 : 0.0
 #if DEBUG
-            let adjustedLP08Contribution = InternalBacktestCounterfactual.overrideVoteIfNeeded(
+            let adjustedLP08Contribution = researchOnMain(fallback: lp08Contribution) { InternalBacktestCounterfactual.overrideVoteIfNeeded(
                 trade: trade,
                 grade: decisionGrade,
                 phase: "L_BUY",
                 ruleID: "L-P08",
                 normalContribution: lp08Contribution
-            )
+            ) }
 #else
             let adjustedLP08Contribution = lp08Contribution
 #endif
@@ -4407,7 +2547,7 @@ class Technical {
             addL("L-P12", LateReboundLowBuyRule.contribution(
                 inventory: trade.simQtyInventory, pricePhase: trade.pricePathPhase))
 #if DEBUG
-            if let marketVote = InternalMarketVoteResearch.contribution(for: .lBuy, date: trade.dateTime) {
+            if let marketVote = researchOnMain(fallback: nil, { InternalMarketVoteResearch.contribution(for: .lBuy, date: trade.dateTime) }) {
                 addL(InternalMarketVoteResearch.ruleID, marketVote)
             }
 
@@ -4423,7 +2563,7 @@ class Technical {
                 trade.simRule = "L"
             }
 #if DEBUG
-            pendingLDecision = InternalBacktestDecisionRecorder.makePending(
+            pendingLDecision = researchOnMain(fallback: nil) { InternalBacktestDecisionRecorder.makePending(
                 trade: trade,
                 grade: decisionGrade,
                 phase: .lBuy,
@@ -4437,10 +2577,10 @@ class Technical {
                     previousClose: prev.priceClose,
                     score: wantL
                 )
-            )
+            ) }
 #endif
         }
-        
+
         let hadInventoryForSellOrAdd = trade.simQtyInventory > 0
         if hadInventoryForSellOrAdd { // E-02：持有庫存才評估賣出與加碼
             //== 賣出 ==================================================
@@ -4481,11 +2621,11 @@ class Technical {
             addS("S-P09", PricePathBottomSellRule.contribution(stockPhase: trade.pricePathPhase))
             // S-P09：個股價格探底前期，獨立增加一分賣出意願，不限定 Grade。
 #if DEBUG
-            InternalMarketPricePathSellCandidate.recordFormalEvaluation(
+            researchOnMain(fallback: ()) { InternalMarketPricePathSellCandidate.recordFormalEvaluation(
                 date: trade.dateTime,
                 stockPhase: trade.pricePathPhase,
                 grade: decisionGrade
-            )
+            ) }
 #endif
             let sp06aApplies = !Self.internalBacktestRemoveSP06a
                 && trade.tHighDiffZ125 > trade.byGrade(grade: decisionGrade,
@@ -4583,7 +2723,7 @@ class Technical {
             addS("S-N03", sGeneralGrade && trade.tHighDiff >= 9 ? -1 : 0) // S-N03：一般評等股票盤中最高價相對昨收大漲時惜賣
             addS("S-N04", trade.simInvestTimes >= 4 ? -1 : 0) // S-N04：多次投入後惜賣
 #if DEBUG
-            if let marketVote = InternalMarketVoteResearch.contribution(for: .sell, date: trade.dateTime) {
+            if let marketVote = researchOnMain(fallback: nil, { InternalMarketVoteResearch.contribution(for: .sell, date: trade.dateTime) }) {
                 addS(InternalMarketVoteResearch.ruleID, marketVote)
             }
 #endif
@@ -4648,7 +2788,7 @@ class Technical {
                 sRoi18 || (!Self.internalBacktestRemoveST01g && sRoi13) || sRoi09
             ) // S-T01f/g/h；Debug 候選可獨立移除 S-T01g
             let sBase = sBase5 || sBase4 || sBase3 || sBase2 || sRoi22
-            
+
             let noInvested60 = simulationContext.hasNoInvestment(inPreviousTradingDays: 60)
             let noInvested45 = simulationContext.hasNoInvestment(inPreviousTradingDays: 45)
             let noInvestedAE01 = simulationContext.hasNoInvestment(
@@ -4708,8 +2848,8 @@ class Technical {
                 normalSell: sell, profitExit: sBase, recoveryExit: sCut,
                 gradeRaw: decisionGrade.rawValue, lowDiff: trade.tLowDiff)
             #if DEBUG
-            if InternalSE01Research.enabled {
-                sellDeferred = InternalSE01Research.suppress(stock: trade.stock.sId, date: trade.dateTime,
+            if researchOnMain(fallback: false, { InternalSE01Research.enabled }) {
+                sellDeferred = researchOnMain(fallback: sellDeferred) { InternalSE01Research.suppress(stock: trade.stock.sId, date: trade.dateTime,
                     newZ: marketH?.indexHighDiffZ125 ?? .nan, oscMax9: trade.tOscMax9,
                     stockDelta: trade.tOscZ125 - prev.tOscZ125,
                     marketDelta: MarketPricePathLookup.oscillatorDelta(current: marketH,
@@ -4717,7 +2857,7 @@ class Technical {
                     mature: index >= 249 && (marketH?.priceObservationCount ?? 0) >= 250
                         && (previousMarket?.priceObservationCount ?? 0) >= 125,
                     normalSell: sell, profitExit: sBase, recoveryExit: sCut,
-                    grade: decisionGrade.rawValue, lowDiff: trade.tLowDiff, control: sellDeferred)
+                    grade: decisionGrade.rawValue, lowDiff: trade.tLowDiff, control: sellDeferred) }
             }
             #endif
             if sellDeferred { sell = false } // S-E01: only delay normal recovery exits.
@@ -4750,13 +2890,13 @@ class Technical {
             if st02hApplies { passedSellGates.append("S-T02h") }
 
 #if DEBUG
-            sell = InternalBacktestCounterfactual.overrideSellIfNeeded(
+            sell = researchOnMain(fallback: sell) { InternalBacktestCounterfactual.overrideSellIfNeeded(
                 trade: trade,
                 grade: decisionGrade,
                 normalSell: sell
-            )
+            ) }
 #endif
-            
+
             //== 反轉賣：先判斷未套用人工操作的正常結果，再保留、
             //   清除冗餘或清除已無法成立的操作意圖。 ==
             if requestedReversal == "S-" {
@@ -4782,7 +2922,7 @@ class Technical {
                 validation.reversal = .clearedInvalid
             }
 #if DEBUG
-            pendingSellDecision = InternalBacktestDecisionRecorder.makePending(
+            pendingSellDecision = researchOnMain(fallback: nil) { InternalBacktestDecisionRecorder.makePending(
                 trade: trade,
                 grade: decisionGrade,
                 phase: .sell,
@@ -4791,9 +2931,9 @@ class Technical {
                 plannedAction: sell ? "SELL" : "HOLD",
                 votes: sVotes,
                 passedGateIDs: passedSellGates
-            )
+            ) }
 #endif
-            
+
             if sell {
                 trade.simQtySell = trade.simQtyInventory // E-04：賣出時一次結清
                 trade.simQtyInventory = 0
@@ -4876,13 +3016,13 @@ class Technical {
                     && trade.simUnitRoi < -25
                     && !ap08WowEarlyBoundarySuppressed ? 1.0 : 0.0
 #if DEBUG
-                let adjustedAP08Contribution = InternalBacktestCounterfactual.overrideVoteIfNeeded(
+                let adjustedAP08Contribution = researchOnMain(fallback: ap08Contribution) { InternalBacktestCounterfactual.overrideVoteIfNeeded(
                     trade: trade,
                     grade: decisionGrade,
                     phase: "ADD",
                     ruleID: "A-P08",
                     normalContribution: ap08Contribution
-                )
+                ) }
 #else
                 let adjustedAP08Contribution = ap08Contribution
 #endif
@@ -4930,12 +3070,12 @@ class Technical {
                     addA(Self.internalBacktestGWA02b ? "GW-A02b" : "GW-A02", firstVisibleWorseningWarning ? score : 0)
                 }
 #if DEBUG
-                if let marketVote = InternalMarketVoteResearch.contribution(for: .add, date: trade.dateTime) {
+                if let marketVote = researchOnMain(fallback: nil, { InternalMarketVoteResearch.contribution(for: .add, date: trade.dateTime) }) {
                     addA(InternalMarketVoteResearch.ruleID, marketVote)
                 }
 #endif
                 let aWantWithoutAN01 = aWant - an01Contribution
-                
+
                 let at01ROIThreshold: Double
                 if let threshold = Self.internalBacktestAT01ROIThresholdOverride {
                     at01ROIThreshold = threshold
@@ -4951,11 +3091,11 @@ class Technical {
                     && (trade.simDays < Self.internalBacktestAT01ShortDaysThreshold
                         || trade.simDays > Self.internalBacktestAT01LongDaysThreshold)
                 let aRoi = (aRoi30 || aRoi25) && aWant >= Self.internalBacktestAT01WantThreshold // A-T01
-                
+
                 let aLow = trade.simUnitRoi > -10 && trade.simUnitRoi < 1 && trade.simRule == "L" && aWant >= (decisionGrade <= .low ? 2 : 3) && trade.simDays < 60 // A-T02
-                
+
                 let addInvest = aLow || aRoi
-                
+
                 if addInvest {
                     trade.simRuleInvest = "A"
                 } else {
@@ -4984,7 +3124,7 @@ class Technical {
                 if aRoi { passedAddGates.append("A-T01") }
                 if aLow { passedAddGates.append("A-T02") }
                 if trade.simInvestAdded != 0 { passedAddGates.append("A-E") }
-                pendingAddDecision = InternalBacktestDecisionRecorder.makePending(
+                pendingAddDecision = researchOnMain(fallback: nil) { InternalBacktestDecisionRecorder.makePending(
                     trade: trade,
                     grade: decisionGrade,
                     phase: .add,
@@ -4993,17 +3133,17 @@ class Technical {
                     plannedAction: addInvest ? "ADD" : "NONE",
                     votes: aVotes,
                     passedGateIDs: passedAddGates
-                )
+                ) }
 #endif
 #if DEBUG
-                InternalBacktestReport.recordAN01Diagnostic(
+                researchOnMain(fallback: ()) { InternalBacktestReport.recordAN01Diagnostic(
                     trade: trade,
                     grade: decisionGrade,
                     aWantWithoutAN01: aWantWithoutAN01,
                     currentPenalty: an01Contribution,
                     actualCandidate: addInvest,
                     actualExecuted: trade.simInvestAdded != 0
-                )
+                ) }
 #endif
             }
         } else if requestedReversal == "S+" || requestedReversal == "S-" {
@@ -5051,7 +3191,7 @@ class Technical {
                 buyIt = true
             }
         }
-        
+
         let oneFee  = round(trade.priceClose * 1.425)    // E-06：1張的手續費
         let oneCost = (trade.priceClose * 1000) + (oneFee > 20 ? oneFee : 20)  //只買1張的成本
         if buyIt && trade.simAmtBalance < oneCost {
@@ -5086,7 +3226,7 @@ class Technical {
             validation.reversal = .clearedInvalid
         }
 
-        
+
         if buyIt {
             // E-05：每次投入一份 moneyBase 額度、按整張成交，並受現金餘額限制。
             // money 是本次買入的可用額度；補買時可把前次零頭餘額加入本次額度。
@@ -5094,7 +3234,7 @@ class Technical {
             if money > trade.simAmtBalance && (trade.simReversed == "" || trade.simAmtBalance > oneCost) {
                 //money(本次額度)大於本金餘額(盈餘)時：只要不是反轉買，或是反轉買而餘額足以買1張時，不必給足money以免盈餘又虛增
                 money = trade.simAmtBalance
-                
+
             }
             if money < oneCost && trade.simReversed == "B+" { //玩家反轉買，錢又不夠時，給足初始本金的倍數使足以至少買1張
                 let oneCostBase = ceil(oneCost / trade.stock.moneyBase)
@@ -5148,7 +3288,7 @@ class Technical {
                 trade.simAmtBalance += (trade.priceClose * trade.simQtySell * 1000) - fee - tax
             }
         }
-        
+
         //== 更新累計數值 ==
 //        if twDateTime.stringFromDate(trade.dateTime) == "2020/05/28" && trade.stock.sId == "1476" {
 //            NSLog("\(trade.stock.sId)\(trade.stock.sName) debug ... ")
@@ -5166,29 +3306,2287 @@ class Technical {
         trade.stock.simMoneyLacked = trade.simMoneyLackedCumulative
         trade.stock.simInvestExceed = trade.simInvestExceedCumulative
 #if DEBUG
-        InternalBacktestDecisionRecorder.updateStrategyFitState(after: trade)
-        InternalBacktestDecisionRecorder.append(
+        researchOnMain(fallback: ()) { InternalBacktestDecisionRecorder.updateStrategyFitState(after: trade) }
+        researchOnMain(fallback: ()) { InternalBacktestDecisionRecorder.append(
             pendingGradeDecision,
             executedAction: gradeActivationPassed ? "GRADE" : "NONE"
-        )
-        InternalBacktestDecisionRecorder.append(
+        ) }
+        researchOnMain(fallback: ()) { InternalBacktestDecisionRecorder.append(
             pendingHDecision,
             executedAction: trade.simQtyBuy > 0 && trade.simRuleBuy == "H" ? "BUY" : "NONE"
-        )
-        InternalBacktestDecisionRecorder.append(
+        ) }
+        researchOnMain(fallback: ()) { InternalBacktestDecisionRecorder.append(
             pendingLDecision,
             executedAction: trade.simQtyBuy > 0 && trade.simRuleBuy == "L" ? "BUY" : "NONE"
-        )
-        InternalBacktestDecisionRecorder.append(
+        ) }
+        researchOnMain(fallback: ()) { InternalBacktestDecisionRecorder.append(
             pendingSellDecision,
             executedAction: trade.simQtySell > 0 ? "SELL" : "NONE"
-        )
-        InternalBacktestDecisionRecorder.append(
+        ) }
+        researchOnMain(fallback: ()) { InternalBacktestDecisionRecorder.append(
             pendingAddDecision,
             executedAction: trade.simInvestAdded != 0 ? "ADD" : "NONE"
-        )
+        ) }
 #endif
         return preservesProvisionalIntent ? UserActionValidation(reversal: requestedReversal.isEmpty ? .none : .retained,
                 manualInvestment: requestedManualInvestment == 0 ? .none : .retained) : validation
     }
+}
+
+/// One ordinary foreground stock at a time. Only IDs, values and saved
+/// evidence cross executors. The main price lease remains held while awaiting
+/// prepare/commit; the worker never shares its models or ModelContext.
+actor IntradayReplayWorker {
+    nonisolated let queue = DispatchSerialQueue(label: "simStock3.intraday.replay")
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+    private let container: ModelContainer
+    private var pendingContext: ModelContext?
+    init(container: ModelContainer) { self.container = container }
+
+    struct Prepared: Sendable {
+        let trace: RecalculationTrace
+        let scenarioEvaluated: Bool
+        let scenarioExecuted: Bool
+        let scenarioCertified: Bool
+        let changedDates: [Date]
+        let window: CalculationWindow
+        let latestOfficial: Date?
+        let completedWork: Bool
+    }
+
+    func prepare(stockID: PersistentIdentifier, quoteID: PersistentIdentifier,
+                 asOf: Date, live: StockCalculationCore.LiveMarketContext?,
+                 checked: ClosedRange<Date>?, listingExclusion: Bool,
+                 lookup: MarketPricePathLookup, injectedLookup: Bool,
+                 scenarioIDs: [PersistentIdentifier]?, skipScenario: Bool) throws -> Prepared? {
+        discard()
+        let c = ModelContext(container)
+        c.author = "simStock3.worker-replay"
+        c.autosaveEnabled = false
+        var keep = false
+        defer { if !keep { c.rollback() } }
+        try Task.checkCancellation()
+        guard let stock = c.model(for: stockID) as? Stock,
+              let quote = c.model(for: quoteID) as? Trade,
+              quote.stock === stock,
+              twDateTime.isSameDay(quote.dateTime, asOf) else { return nil }
+        stock.workerExcludesPreListingMonths = listingExclusion
+        let rows = try Trade.fetchCalculationWindow(in: c, for: stock)
+        guard rows.last?.persistentModelID == quoteID,
+              Set(rows.map(\.dateTime)).count == rows.count else { return nil }
+        let needs = StockCalculationCore.RecalculationRequirements(stock: stock, trades: rows)
+        let today = twDateTime.startOfDay(asOf)
+        guard !needs.historyRebuild, !needs.completedHistoryReplay,
+              !needs.technicalMigration, !needs.technicalVersionMigration,
+              !needs.volumeStatisticsMigration, !needs.simulationMigration,
+              stock.technicalDirtyFrom.map({ $0 >= today }) != false,
+              stock.simulationDirtyFrom.map({ $0 >= today }) != false,
+              stock.manualIntentValidationFrom.map({ $0 >= today }) != false else { return nil }
+        let technical = StockCalculationCore(workerContext: c, marketLookup: lookup,
+                                             useSavedMarketSemantics: !injectedLookup)
+        technical.liveMarketContext = live
+        technical.checkedMarketSequence = checked
+        let trace: RecalculationTrace
+        if needs.isPending {
+            let plan = RecalculationPlan(
+                technical: stock.technicalDirtyFrom.map { .from($0) } ?? .none,
+                simulation: stock.simulationDirtyFrom.map { .from($0) } ?? .none,
+                resetDerivedSimulationState: stock.simulationDirtyFrom != nil,
+                resumePendingTechnicalWork: true)
+            trace = try technical.recalculate(stock: stock, plan: plan, verifiedWindow: rows)
+        } else { trace = RecalculationTrace() }
+        try Task.checkCancellation()
+        // Any unexpected historical replay stays on the established recovery
+        // path; the worker context has not written even a pending marker.
+        guard (trace.technicalDates + trace.simulationDates).allSatisfy({
+            twDateTime.startOfDay($0) == today
+        }) else { return nil }
+        var executed = false
+        var certified = false
+        var evaluated = false
+        if live != nil, stock.technicalDirtyFrom == nil, stock.simulationDirtyFrom == nil,
+           trace.simulationDependencyIssue == nil,
+           technical.marketReadinessObservation(on: quote.dateTime)?.hasSimulationValues == true {
+            if IntradayScenarioPolicy.permits(quote, asOf: asOf) {
+                if !skipScenario || needs.isPending {
+                    let tail = Array(rows.suffix(251))
+                    // The main ledger keeps the preceding day's historical IDs.
+                    // Materialize from the already loaded worker window and
+                    // verify membership; a changed window may not reuse a receipt.
+                    let cached = scenarioIDs.flatMap { ids -> [Trade]? in
+                        let byID = Dictionary(uniqueKeysWithValues: tail.map { ($0.persistentModelID, $0) })
+                        let restored = ids.compactMap { byID[$0] }
+                        return restored.map(\.persistentModelID) == tail.map(\.persistentModelID) ? restored : nil
+                    }
+                    let p10 = technical.calculatePriceScenarios(stock, trades: cached ?? tail) { executed = true }
+                    if p10.action != nil {
+                        stock.p10Action = p10.action; stock.p10Date = p10.date
+                        stock.p10L = p10.L.joined(separator: "|"); stock.p10H = p10.H.joined(separator: "|")
+                        stock.p10Rule = p10.rule
+                    } else if stock.p10Action != nil { stock.p10Reset() }
+                    certified = p10.date != nil
+                }
+                evaluated = true
+            } else {
+                if stock.p10Date != nil || stock.p10Action != nil { stock.p10Reset() }
+                evaluated = true
+            }
+        }
+        try Task.checkCancellation()
+        // A stock replay may never write a second stock or a MarketDay.
+        guard c.insertedModelsArray.isEmpty, c.deletedModelsArray.isEmpty,
+              c.changedModelsArray.allSatisfy({ model in
+                  if let changed = model as? Trade { return changed.stock === stock }
+                  return (model as? Stock) === stock
+              }) else { return nil }
+        let changedDates = c.changedModelsArray.compactMap { ($0 as? Trade)?.dateTime }
+        pendingContext = c
+        keep = true
+        return Prepared(trace: trace, scenarioEvaluated: evaluated, scenarioExecuted: executed,
+            scenarioCertified: certified, changedDates: changedDates,
+            window: stock.calculationWindow,
+            latestOfficial: rows.last(where: \.hasUsableOfficialPrice)?.dateTime,
+            completedWork: !StockCalculationCore.RecalculationRequirements(stock: stock, trades: rows).isPending)
+    }
+
+    func commit() throws {
+        guard let c = pendingContext else { throw CocoaError(.fileNoSuchFile) }
+        defer { pendingContext = nil }
+        do { try Task.checkCancellation(); if c.hasChanges { try c.save() } }
+        catch { c.rollback(); throw error }
+    }
+
+    func discard() { pendingContext?.rollback(); pendingContext = nil }
+}
+
+// Network, timers, UI callbacks and the normal ModelContext stay MainActor.
+// Workers can construct StockCalculationCore but never this facade.
+@MainActor final class Technical {
+    // The UI-facing facade owns its main-context core. The worker creates
+    // an entirely separate core/context; no instance is ever shared.
+    private let core: StockCalculationCore
+    private var context: ModelContext { core.context }
+    typealias YahooUpdateSummary = StockCalculationCore.YahooUpdateSummary
+    typealias YahooQuoteResult = StockCalculationCore.YahooQuoteResult
+    typealias LiveMarketContext = StockCalculationCore.LiveMarketContext
+    typealias P10 = StockCalculationCore.P10
+    private typealias RecalculationRequirements = StockCalculationCore.RecalculationRequirements
+    nonisolated static var technicalRuleVersion: String { StockCalculationCore.technicalRuleVersion }
+    nonisolated static var simulationRuleVersion: String { StockCalculationCore.simulationRuleVersion }
+    nonisolated static var dataRuleVersion: String { StockCalculationCore.dataRuleVersion }
+    private static var currentTechnicalStateVersion: Int { StockCalculationCore.currentTechnicalStateVersion }
+    private static var currentSimulationStateVersion: Int { StockCalculationCore.currentSimulationStateVersion }
+    var liveMarketContext: LiveMarketContext? {
+        get { core.liveMarketContext }
+        set { core.liveMarketContext = newValue }
+    }
+    var checkedMarketSequence: ClosedRange<Date>? {
+        get { core.checkedMarketSequence }
+        set { core.checkedMarketSequence = newValue }
+    }
+    var countTWSE: Int? {
+        get { core.countTWSE }
+        set { core.countTWSE = newValue }
+    }
+    var progressTWSE: Int? {
+        get { core.progressTWSE }
+        set { core.progressTWSE = newValue }
+    }
+    var errorTWSE: Int {
+        get { core.errorTWSE }
+        set { core.errorTWSE = newValue }
+    }
+    private(set) var lastRecalculationTrace: RecalculationTrace {
+        get { core.lastRecalculationTrace }
+        set { core.lastRecalculationTrace = newValue }
+    }
+    var recalculationSave: (() throws -> Void)? {
+        get { core.recalculationSave }
+        set { core.recalculationSave = newValue }
+    }
+    private var stockCount: Int {
+        get { core.stockCount }
+        set { core.stockCount = newValue }
+    }
+    private var stockProgress: Int {
+        get { core.stockProgress }
+        set { core.stockProgress = newValue }
+    }
+    private var marketLookupNeedsReload: Bool {
+        get { core.marketLookupNeedsReload }
+        set { core.marketLookupNeedsReload = newValue }
+    }
+    private static func hasPendingMarketChanges(in context: ModelContext) -> Bool {
+        StockCalculationCore.hasPendingMarketChanges(in: context)
+    }
+    var marketLookupReloadCount: Int { core.marketLookupReloadCount }
+    var marketLookupObservationCount: Int { core.marketLookupObservationCount }
+    func reloadMarketPricePathLookup() { core.reloadMarketPricePathLookup() }
+    func reloadMarketPricePathLookupIfNeeded() { core.reloadMarketPricePathLookupIfNeeded() }
+    func invalidateMarketPricePathLookup() { core.invalidateMarketPricePathLookup() }
+    func prepareMarketPricePathLookup(from start: Date, through end: Date, checkPendingChanges: Bool = false) {
+        core.prepareMarketPricePathLookup(from: start, through: end, checkPendingChanges: checkPendingChanges)
+    }
+    func marketObservation(on date: Date) -> MarketPricePathLookup.Observation? { core.marketObservation(on: date) }
+    func marketReadinessObservation(on date: Date) -> MarketPricePathLookup.Observation? { core.marketReadinessObservation(on: date) }
+    func simulationDependencyIssue(trades: [Trade], index: Int,
+                                   technicalPendingFrom: Date? = nil, technicalVersionIsCurrent: Bool = true) -> SimulationDependencyIssue? {
+        core.simulationDependencyIssue(trades: trades, index: index,
+            technicalPendingFrom: technicalPendingFrom, technicalVersionIsCurrent: technicalVersionIsCurrent)
+    }
+    @discardableResult
+    func recalculate(stock: Stock, plan: RecalculationPlan) throws -> RecalculationTrace {
+        try core.recalculate(stock: stock, plan: plan)
+    }
+    @discardableResult
+    private func recalculate(stock: Stock, plan: RecalculationPlan, verifiedWindow: [Trade]) throws -> RecalculationTrace {
+        try core.recalculate(stock: stock, plan: plan, verifiedWindow: verifiedWindow)
+    }
+    @discardableResult
+    func recalculate(stock: Stock, changes: TradeChangeSet) throws -> RecalculationTrace {
+        try core.recalculate(stock: stock, changes: changes)
+    }
+    func recalculationPlan(stock: Stock, changes: TradeChangeSet) throws -> RecalculationPlan {
+        try core.recalculationPlan(stock: stock, changes: changes)
+    }
+    func persistDirtyState(for stock: Stock, plan: RecalculationPlan) throws {
+        try core.persistDirtyState(for: stock, plan: plan)
+    }
+    func adoptLegacyHistoryCoverage(for stock: Stock, trades: [Trade], marketDays: [MarketDay]) throws {
+        try core.adoptLegacyHistoryCoverage(for: stock, trades: trades, marketDays: marketDays)
+    }
+    private func saveRecalculation() throws { try core.saveRecalculation() }
+    private func calculatePriceScenarios(_ stock: Stock, trades: [Trade], onStarted: () -> Void) -> P10 {
+        core.calculatePriceScenarios(stock, trades: trades, onStarted: onStarted)
+    }
+
+    private(set) var backgroundIntradayReplayCount = 0
+    private(set) var ordinaryQuoteCheckpointCount = 0
+
+    /// Returns nil only when the stock requires the existing non-ordinary
+    /// recovery path. A failed save throws, so the saved dirty state is retried.
+    func settleOrdinaryIntradayInBackground(_ stock: Stock, asOf: Date,
+                      readSession: OfficialPriceReadSession, canUseLiveInputs: Bool,
+                      sourceCutoff: Date?) async throws -> Bool? {
+#if DEBUG
+        guard !ProcessInfo.processInfo.arguments.contains(where: {
+            $0.hasPrefix("--candidate-") || $0.hasPrefix("--internal-backtest")
+                || $0.hasPrefix("--run-internal-backtest") || $0.hasPrefix("--backtest")
+        }) else { return nil }
+#endif
+        guard PriceUpdateLease.isBusy(context), recalculationSave == nil,
+              stock.modelContext === context, stock.isListed,
+              stock.technicalStateVersion == Self.currentTechnicalStateVersion,
+              stock.simulationStateVersion == Self.currentSimulationStateVersion,
+              let latest = try Trade.last(in: context, for: stock),
+              twDateTime.isSameDay(latest.dateTime, asOf),
+              latest.dataSource.lowercased() == "yahoo" else { return nil }
+        let diagnosticStart = ProcessInfo.processInfo.systemUptime
+        // The raw price and retry boundary were already saved by the quote
+        // writer; a shared-market invalidation also needs a durable boundary.
+        if context.hasChanges { try context.save() }
+        readSession.refreshChanges()
+        let ledger = readSession.ledger
+        guard ledger.isReliable else { return nil }
+        try ledger.confirmListingEvidenceAfterJournalRefresh(for: stock)
+        let key = ledger.p10Key(for: stock, quote: latest)
+        let stockID = stock.persistentModelID
+        let quoteID = latest.persistentModelID
+        let live = canUseLiveInputs ? liveMarketContext : nil
+        let permitsScenario = live != nil && IntradayScenarioPolicy.permits(latest, asOf: asOf)
+        let skipScenario = permitsScenario && ledger.hasP10(stock, quote: latest)
+        let scenarioIDs = permitsScenario && !skipScenario
+            ? try ledger.scenarioRows(for: stock, quote: latest, asOf: asOf,
+                                      loadedWindow: { readSession.cachedScenarioWindow(for: stock) })
+                    .map(\.persistentModelID) : nil
+        let previous = try Trade.windowEndpoint(in: context, for: stock, ascending: false,
+            before: twDateTime.startOfDay(asOf))?.dateTime ?? asOf
+        core.prepareMarketPricePathLookup(from: min(previous, live?.previousTradingDay ?? previous),
+                                          through: asOf)
+        let worker = IntradayReplayWorker(container: context.container)
+#if DEBUG
+        print("WORKER_PREPARE_MAIN \(stock.sId) ms=\((ProcessInfo.processInfo.systemUptime-diagnosticStart)*1000)")
+#endif
+        guard let prepared = try await worker.prepare(stockID: stockID, quoteID: quoteID, asOf: asOf,
+            live: live, checked: checkedMarketSequence,
+            listingExclusion: ledger.listingProof(for: stock)?.hasEarlierOfficialPrice == false,
+            lookup: core.marketPricePathLookup, injectedLookup: core.hasInjectedMarketLookup,
+            scenarioIDs: scenarioIDs, skipScenario: skipScenario) else { return nil }
+        let afterPrepare = ProcessInfo.processInfo.systemUptime
+        // Navigation is allowed while the worker runs, but write operations
+        // stay locked. Journal/key verification also rejects superseded inputs.
+        readSession.refreshChanges()
+        guard !Task.isCancelled, !context.hasChanges, PriceUpdateLease.isBusy(context),
+              ledger.isReliable, stock.modelContext === context, latest.persistentModelID == quoteID,
+              ledger.p10Key(for: stock, quote: latest) == key else {
+            await worker.discard()
+            try Task.checkCancellation()
+            throw CocoaError(.userCancelled)
+        }
+#if DEBUG
+        print("WORKER_VALIDATE_MAIN \(stock.sId) ms=\((ProcessInfo.processInfo.systemUptime-afterPrepare)*1000)")
+#endif
+        try await worker.commit()
+        let afterCommit = ProcessInfo.processInfo.systemUptime
+        // Fetch changed models on the main context: model(for:) alone can
+        // still return a registered object with its earlier values.
+        _ = try context.fetch(FetchDescriptor<Stock>(predicate: #Predicate { $0.persistentModelID == stockID }))
+        // Coalesce nearby changed dates, but do not re-fetch all intervening
+        // years when an older manual-intent row and the live row both changed.
+        var changedRanges: [ClosedRange<Date>] = []
+        for date in Set(prepared.changedDates).sorted() {
+            if let last = changedRanges.last, date.timeIntervalSince(last.upperBound) <= 7 * 24 * 3600 {
+                changedRanges[changedRanges.count - 1] = last.lowerBound...date
+            } else {
+                changedRanges.append(date...date)
+            }
+        }
+        for range in changedRanges {
+            _ = try Trade.fetch(in: context, for: stock, start: range.lowerBound, end: range.upperBound)
+        }
+        let refreshedQuote = try Trade.last(in: context, for: stock)
+        readSession.refreshChanges()
+        try ledger.confirmListingEvidenceAfterJournalRefresh(for: stock)
+        ledger.rememberVerifiedSource(stock, latest: prepared.latestOfficial, window: prepared.window, through: sourceCutoff)
+        if prepared.completedWork { ledger.rememberCompletedWork(stock) }
+        lastRecalculationTrace = prepared.trace
+        backgroundIntradayReplayCount += 1
+        if prepared.scenarioExecuted { p10ExecutionCount += 1 }
+        if prepared.scenarioCertified, let refreshedQuote { ledger.rememberP10(stock, quote: refreshedQuote) }
+#if DEBUG
+        print("WORKER_MERGE_MAIN \(stock.sId) ms=\((ProcessInfo.processInfo.systemUptime-afterCommit)*1000) changedRows=\(prepared.changedDates.count)")
+#endif
+        return prepared.scenarioEvaluated
+    }
+
+    var yahooBatchSchedule = YahooBatchSchedule()
+    private var yahooBatchScheduleFile: URL?
+    @MainActor func saveYahooBatchSchedule() {
+        guard let file = yahooBatchScheduleFile else { return }
+        do { try JSONEncoder().encode(yahooBatchSchedule).write(to: file, options: .atomic) }
+        catch { simLog.addLog("Yahoo 同批計時保存失敗：\(error.localizedDescription)") }
+    }
+    var yahooSchedulingIsForeground = true
+    private var timer:Timer?
+    var automaticYahooUpdateRequest: (([Stock]) -> Void)?
+    var requiredDataRuleMigrationRequest: (([Stock]) -> Void)?
+    private var isOffDay:Bool = false
+    private var timeTradesUpdated:Date = .distantPast
+    private(set) var timeLastTrade:Date = Date.distantPast
+    private let requestInterval:TimeInterval = 120
+    private var nextInterval:TimeInterval? = nil
+    private let tradingCalendar: TWSETradingCalendar
+    private let priceSession: URLSession
+    private(set) var officialPriceRevision = 0
+    private var marketSaveSubscription: AnyCancellable?
+    private var calendarRequestPending = false
+
+
+    private var marketTimeInterval:TimeInterval {
+        let now = twDateTime.now()
+        let intervalTill0900 = twDateTime.time0900(now).timeIntervalSince(now)
+        if intervalTill0900 > requestInterval {
+            return intervalTill0900
+        }
+        return requestInterval
+    }
+
+    private var isMarketingTime:Bool {
+        let now = twDateTime.now()
+        return (twDateTime.inMarketingTime(timeLastTrade, forToday: true, asOf: now)
+            || (twDateTime.inMarketingTime(timeTradesUpdated, forToday: true, asOf: now)
+                && twDateTime.inMarketingTime(now, delay: 2, forToday: true, asOf: now))) && !isOffDay
+    }
+
+    private var realtime:Bool {
+        let now = twDateTime.now()
+        return isMarketingTime || (timeTradesUpdated > twDateTime.time1330(twDateTime.yesterday(now), delayMinutes: 3)
+            && timeTradesUpdated < twDateTime.time1330(now, delayMinutes: 2) && !isOffDay)
+    }
+
+    enum simAction: Equatable {
+        case realtime       //下載了盤中價
+        case newTrades      //下載了最近的歷史價
+        case allTrades      //下載從頭開始的歷史價，根據cnyes的下載範圍切換到此，也包含simResetAll的工作
+        case tUpdateAll     //重算技術數值，也包含simResetAll的工作
+        // RETIRED: Legacy live-store test action. Internal Backtest now creates
+        // explicit RecalculationPlan values for isolated database copies.
+        // case simTesting
+        case simUpdateAll   //更新模擬，不清除反轉和加碼
+        case simUpdateFrom(Date) //從最早受影響日重播並重新驗證人工操作
+        case simResetAll    //相容舊入口；現改為保留並重新驗證人工操作
+        case TWSE
+    }
+
+
+    @MainActor init(
+        modelContext: ModelContext,
+        marketPricePathLookup: MarketPricePathLookup? = nil,
+        tradingCalendar: TWSETradingCalendar = .shared,
+        priceSession: URLSession = .shared
+    ) {
+        self.timeTradesUpdated = defaults.timeTradesUpdated
+        self.tradingCalendar = tradingCalendar
+        self.priceSession = priceSession
+        self.core = StockCalculationCore(mainContext: modelContext, marketLookup: marketPricePathLookup)
+        self.yahooBatchScheduleFile = modelContext.container.configurations.first.flatMap {
+            $0.isStoredInMemoryOnly ? nil : $0.url.appendingPathExtension("yahoo-batch-v1.json")
+        }
+        if let file = yahooBatchScheduleFile, let data = try? Data(contentsOf: file),
+           let saved = try? JSONDecoder().decode(YahooBatchSchedule.self, from: data) {
+            self.yahooBatchSchedule = saved
+        }
+        // Raw import/cleanup can save MarketDay without using this Technical
+        // instance. Observe only market writes in the same container: ordinary
+        // stock replay saves must not repeatedly reload the shared market.
+        let observedContainer = modelContext.container
+        self.marketSaveSubscription = NotificationCenter.default
+            .publisher(for: ModelContext.willSave)
+            .sink { [weak self] notification in
+                guard let changed = notification.object as? ModelContext,
+                      changed.container === observedContainer,
+                      StockCalculationCore.hasPendingMarketChanges(in: changed) else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { self?.marketLookupNeedsReload = true }
+                } else {
+                    Task { @MainActor [weak self] in self?.marketLookupNeedsReload = true }
+                }
+            }
+//        timeTradesUpdated = defaults.timeTradesUpdated
+    }
+
+    @discardableResult
+    @MainActor func refreshTradingCalendar(for date: Date = twDateTime.now()) async -> TWSEMarketDayDecision {
+        let decision = await tradingCalendar.decision(for: date)
+        let yahooPaused = await tradingCalendar.isYahooPaused(asOf: date)
+        isOffDay = decision.status == .closed || yahooPaused
+        if decision.refreshed {
+            simLog.addLog("TWSE 休市日曆已更新並保存。")
+        } else if let error = decision.refreshError {
+            simLog.addLog("TWSE 休市日曆更新失敗，交易日仍待確認：\(error)")
+        }
+        if decision.status == .unknown {
+            simLog.addLog("TWSE 休市日曆已過期或年度不足；正式資料日期仍待確認，保留補查與重算閘門。")
+        }
+        return decision
+    }
+
+    @MainActor func needsTradingCalendarRefreshWait(for date: Date) async -> Bool {
+        await tradingCalendar.needsRefreshWait(for: date)
+    }
+
+    @MainActor func provisionalTradingCalendar(for date: Date) async -> TWSETradingCalendarSnapshot? {
+        await tradingCalendar.provisionalSnapshot(for: date)
+    }
+
+    @MainActor func latestCompletedTWSETradingDay(asOf date: Date = twDateTime.now()) async -> Date? {
+        await tradingCalendar.latestCompletedTradingDay(asOf: date)
+    }
+
+    @MainActor func isYahooPaused(asOf now: Date) async -> Bool {
+        await tradingCalendar.isYahooPaused(asOf: now)
+    }
+
+    @MainActor
+    func recheckYahooTradingDay() async {
+        do { try await tradingCalendar.clearYahooPause() }
+        catch { simLog.addLog("Yahoo 休市備援清除失敗：\(error.localizedDescription)") }
+    }
+
+    @MainActor
+    func finishYahooTradingDayCheck(_ summary: inout YahooUpdateSummary,
+                                   expectedStocks: Int, asOf now: Date) async {
+        let previous = await latestCompletedTWSETradingDay(asOf: twDateTime.startOfDay(now))
+        guard let pause = YahooTradingDayFallback.evaluate(asOf: now,
+            expectedStockCount: expectedStocks, stockQuoteDates: summary.quoteDates,
+            marketQuoteDate: summary.previousMarketQuoteDate,
+            previousTradingDay: previous, interrupted: Task.isCancelled) else { return }
+        do {
+            try await tradingCalendar.setYahooPause(pause)
+            summary.pausedForDay = true
+            isOffDay = true
+            invalidateTimer()
+            simLog.addLog("Yahoo 休市備援：整輪個股及大盤仍為前日行情，今日暫停自動查價；手動更新可重新確認。")
+        } catch {
+            simLog.addLog("Yahoo 休市備援保存失敗，未停用後續查價：\(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    func updateYahooPrices(
+        stocks: [Stock],
+        updateMarket: Bool = true,
+        asOf now: Date = twDateTime.now(),
+        rawPricesOnly: Bool = false,
+        calculateMarketTechnical: Bool = true,
+        checksMarketHolidayFallback: Bool = true,
+        permitsNextRequest: () -> Bool = { true },
+        onProgress: ((String) -> Void)? = nil,
+        onStockQuoteSaved: ((Stock) async -> Void)? = nil
+    ) async -> YahooUpdateSummary {
+        // Raw source stages share the daily pipeline's scheduling lifecycle.
+        if !rawPricesOnly { invalidateTimer() }
+        var summary = YahooUpdateSummary()
+        if !rawPricesOnly {
+            let grouped = (try? Stock.fetchGrouped(in: context)) ?? stocks
+            let pending = grouped.filter { hasPendingDataRecalculation(in: [$0]) }
+            guard pending.isEmpty else {
+                requiredDataRuleMigrationRequest?(pending)
+                return summary
+            }
+        }
+        if checksMarketHolidayFallback, await isYahooPaused(asOf: now) {
+            summary.pausedForDay = true
+            return summary
+        }
+        let originalLiveContext = liveMarketContext
+        if !rawPricesOnly, liveMarketContext == nil,
+           let previous = await latestCompletedTWSETradingDay(asOf: twDateTime.startOfDay(now)) {
+            liveMarketContext = .init(asOf: now, previousTradingDay: previous)
+        }
+        defer { liveMarketContext = originalLiveContext }
+        let progress = OperationProgress(subjects: stocks.map { .stock($0.sId) } + (updateMarket ? [.market] : []))
+        var quoteDatesByIndex: [Int: Date] = [:]
+        let session = priceSession
+        await withTaskGroup(of: YahooStockHTTPResult.self) { group in
+            var nextIndex = 0
+            // Admission and all persistence stay on MainActor. A completed request
+            // frees a slot immediately; a slow earlier stock cannot hold the queue.
+            @MainActor func enqueueNext() -> Bool {
+                guard nextIndex < stocks.count, !Task.isCancelled, permitsNextRequest() else { return false }
+                let index = nextIndex
+                let stockID = stocks[index].sId
+                nextIndex += 1
+                summary.requestedStocks += 1
+                onProgress?(progress.message(for: .stock(stockID), "\(stockID) \(stocks[index].sName) 查詢 Yahoo"))
+                group.addTask {
+                    await Self.requestYahooPrice(stockID: stockID, index: index, session: session)
+                }
+                return true
+            }
+            for _ in 0..<3 { if !enqueueNext() { break } }
+            while let response = await group.next() {
+                guard !Task.isCancelled else {
+                    group.cancelAll()
+                    break
+                }
+                let stock = stocks[response.index]
+                let result = applyYahooPrice(response, to: stock, asOf: now,
+                    allowsOrdinaryCheckpoint: rawPricesOnly && onStockQuoteSaved != nil && twDateTime.isInSession(now))
+                if let quoteDate = result.quoteDate { quoteDatesByIndex[response.index] = quoteDate }
+                if result.succeeded { summary.successfulStockIDs.insert(stock.sId) }
+                if result.updated { summary.updatedStocks += 1 }
+                _ = enqueueNext()
+                // Refill the HTTP slot before processing the saved stock. Network
+                // requests remain parallel; all persistence/replay stays serial on MainActor.
+                if let onStockQuoteSaved, !Task.isCancelled { await onStockQuoteSaved(stock) }
+            }
+        }
+        // Keep the observable summary in input order, independently of HTTP completion order.
+        summary.quoteDates = quoteDatesByIndex.keys.sorted().compactMap { quoteDatesByIndex[$0] }
+        if updateMarket && !Task.isCancelled && permitsNextRequest() {
+            onProgress?(progress.message(for: .market, "大盤 查詢 Yahoo 當日指數"))
+            do {
+                summary.marketUpdated = try await MarketDataStore(modelContext: context, session: priceSession)
+                    .updateYahooQuote(asOf: now, calculateTechnical: calculateMarketTechnical)
+                summary.marketCalculationDeferred = !calculateMarketTechnical
+                if summary.marketUpdated { invalidateMarketPricePathLookup() }
+            } catch MarketDataStore.DataError.noCurrentQuote(let date) {
+                summary.previousMarketQuoteDate = date
+                simLog.addLog("Yahoo 大盤尚無當日交易行情，保留原資料。")
+            } catch {
+                summary.marketFailed = true
+                simLog.addLog("Yahoo 大盤更新失敗：\(error.localizedDescription)")
+            }
+        }
+        if !rawPricesOnly {
+            // Legacy callers may refresh only already-valid same-day states.
+            for stock in stocks { refreshSameDayMarketSimulation(for: stock, asOf: now) }
+        }
+        if updateMarket && checksMarketHolidayFallback {
+            await finishYahooTradingDayCheck(&summary, expectedStocks: stocks.count, asOf: now)
+        }
+        if !rawPricesOnly, !stocks.isEmpty, !summary.pausedForDay { scheduleIntradayYahooUpdates(stocks, asOf: now) }
+        return summary
+    }
+
+    private nonisolated static func requestYahooPrice(
+        stockID: String, index: Int, session: URLSession
+    ) async -> YahooStockHTTPResult {
+        do {
+            try Task.checkCancellation()
+            guard let url = URL(string: "https://tw.stock.yahoo.com/quote/" + stockID) else {
+                throw URLError(.badURL)
+            }
+            let (data, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: 30))
+            try Task.checkCancellation()
+            return .init(index: index, data: data, statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0,
+                         failure: nil)
+        } catch {
+            return .init(index: index, data: Data(), statusCode: 0, failure: error.localizedDescription)
+        }
+    }
+
+    /// Single-stock callers share the same transport and serial persistence path.
+    @MainActor
+    func fetchYahooPrice(_ stock: Stock, asOf now: Date) async -> YahooQuoteResult {
+        let response = await Self.requestYahooPrice(stockID: stock.sId, index: 0, session: priceSession)
+        return applyYahooPrice(response, to: stock, asOf: now)
+    }
+
+    /// No suspension between validation and save: replies cannot interleave SwiftData writes.
+    @MainActor
+    private func applyYahooPrice(_ response: YahooStockHTTPResult, to stock: Stock,
+                                 asOf now: Date, allowsOrdinaryCheckpoint: Bool = false) -> YahooQuoteResult {
+        guard !Task.isCancelled, stock.modelContext === context,
+              !context.deletedModelsArray.contains(where: { ($0 as? Stock) === stock }) else {
+            return YahooQuoteResult(succeeded: false, updated: false)
+        }
+        do {
+            if let failure = response.failure {
+                throw MarketDataStore.DataError.invalidResponse(failure)
+            }
+            guard (200..<300).contains(response.statusCode),
+                  let html = String(data: response.data, encoding: .utf8),
+                  let regex = try? NSRegularExpression(pattern: #"<time\s+(?:datatime|datetime)="([^"]+)""#),
+                  let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+                  let range = Range(match.range(at: 1), in: html),
+                  let dt = twDateTime.strictDateFromString(String(html[range]), format: "yyyy/MM/dd HH:mm")
+                    ?? twDateTime.dateFromInternetTimestamp(String(html[range])),
+                  dt <= now.addingTimeInterval(twDateTime.quoteFutureTolerance),
+                  let open = YahooValueParser.labeledValue("開盤", inHTML: html).flatMap({ YahooValueParser.price($0) }),
+                  let high = YahooValueParser.labeledValue("最高", inHTML: html).flatMap({ YahooValueParser.price($0) }),
+                  let low = YahooValueParser.labeledValue("最低", inHTML: html).flatMap({ YahooValueParser.price($0) }),
+                  let close = YahooValueParser.labeledValue("成交", inHTML: html).flatMap({ YahooValueParser.price($0) }),
+                  let volume = YahooValueParser.labeledValue("總量", inHTML: html).flatMap({ YahooValueParser.volume($0) }),
+                  high >= max(open, close), low <= min(open, close) else {
+                throw MarketDataStore.DataError.invalidResponse("Yahoo 個股當日時間或行情無效")
+            }
+            if twDateTime.startOfDay(dt) < twDateTime.startOfDay(now) {
+                simLog.addLog("\(stock.sId) Yahoo 尚無當日交易行情，保留原資料。")
+                return YahooQuoteResult(succeeded: false, updated: false, quoteDate: dt)
+            }
+            guard twDateTime.startOfDay(dt) == twDateTime.startOfDay(now) else {
+                throw MarketDataStore.DataError.invalidResponse("Yahoo 個股行情日期無效")
+            }
+            let trade = try Trade.ensureTrade(in: context, for: stock, on: dt)
+            if trade.dataSource == "yahoo", trade.dateTime > dt {
+                return YahooQuoteResult(succeeded: false, updated: false)
+            }
+            let authoritative = trade.dataSource == "TWSE" && trade.priceClose.isFinite && trade.priceClose > 0
+            let changed = !authoritative && (trade.dataSource != "yahoo"
+                || trade.dateTime != dt || trade.priceClose != close || trade.priceOpen != open
+                || trade.priceHigh != high || trade.priceLow != low || trade.volumeClose != volume)
+            if changed {
+                trade.dateTime = dt; trade.priceOpen = open; trade.priceHigh = high
+                trade.priceLow = low; trade.priceClose = close; trade.volumeClose = volume
+                trade.dataSource = "yahoo"
+                let day = twDateTime.startOfDay(dt)
+                if allowsOrdinaryCheckpoint, recalculationSave == nil,
+                   try core.persistOrdinaryQuoteCheckpoint(stock: stock, quote: trade, day: day) {
+                    ordinaryQuoteCheckpointCount += 1
+                } else {
+                    try persistDirtyState(for: stock, plan: RecalculationPlan(
+                        technical: .from(day), simulation: .none))
+                }
+                timeLastTrade = max(timeLastTrade, dt)
+            }
+            stock.yahooCheckedAt = now
+            try context.save()
+            // A pre-close quote received after close is still a pre-close quote.
+            if dt >= twDateTime.time1330(dt) {
+                defaults.recordYahooCloseRefresh(stockIDs: [stock.sId], at: dt)
+            }
+            simLog.markYahooRecovered(stockID: stock.sId)
+            return YahooQuoteResult(succeeded: true, updated: changed, quoteDate: dt)
+        } catch {
+            simLog.addLog("\(stock.sId) Yahoo 更新失敗：\(error.localizedDescription)")
+            return YahooQuoteResult(succeeded: false, updated: false)
+        }
+    }
+
+    @MainActor func refreshLivePriceScenarios(_ stocks: [Stock], asOf: Date? = nil,
+                                   readSession: OfficialPriceReadSession? = nil) {
+        runP10(stocks, asOf: asOf ?? liveMarketContext?.asOf ?? twDateTime.now(),
+               readSession: readSession)
+    }
+
+    /// A market tick changes today's votes even if this stock's quote did not move.
+    @MainActor
+    func refreshSameDayMarketSimulation(for stock: Stock, asOf date: Date) {
+        lastRecalculationTrace = RecalculationTrace()
+        guard !hasPendingDataRuleMigration(in: [stock]), !stock.requiresHistoryRebuild,
+              let latest = try? Trade.last(in: context, for: stock),
+              twDateTime.startOfDay(latest.dateTime) == twDateTime.startOfDay(date),
+              stock.technicalDirtyFrom != nil || stock.simulationDirtyFrom != nil else { return }
+        do {
+            _ = try recalculate(stock: stock, plan: RecalculationPlan(
+                technical: stock.technicalDirtyFrom.map { .from($0) } ?? .none,
+                simulation: stock.simulationDirtyFrom.map { .from($0) } ?? .none,
+                resumePendingTechnicalWork: true))
+        } catch {
+            simLog.addLog("\(stock.sId) 當日重算未完成，保留待辦：\(error)")
+        }
+    }
+
+    @MainActor
+    func scheduleIntradayYahooUpdates(_ stocks: [Stock], asOf now: Date = twDateTime.now()) {
+        invalidateTimer()
+        guard !stocks.isEmpty, !isOffDay, yahooSchedulingIsForeground,
+              let next = yahooBatchSchedule.nextDate(asOf: now) else { return }
+        let stockIDs = stocks.map(\.sId)
+
+        timer = Timer.scheduledTimer(withTimeInterval: max(0.01, next.timeIntervalSince(now)), repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard !self.isOffDay, self.yahooSchedulingIsForeground,
+                      twDateTime.now() < YahooBatchSchedule.automaticEnd(twDateTime.now()) else {
+                    self.invalidateTimer()
+                    return
+                }
+                let currentStocks = (try? Stock.fetch(in: self.context, sId: stockIDs)) ?? []
+                if let automaticYahooUpdateRequest = self.automaticYahooUpdateRequest {
+                    automaticYahooUpdateRequest(currentStocks)
+                } else {
+                    _ = await self.updateYahooPrices(stocks: currentStocks)
+                }
+            }
+        }
+
+        if let timer, timer.isValid {
+            simLog.addLog("Yahoo 盤中更新排程：" + String(format: "%.1fs", timer.fireDate.timeIntervalSince(twDateTime.now())))
+        }
+    }
+
+    @MainActor func downloadStocks(doItNow:Bool = false) { //每10天下載股票代號簡稱清單
+        if doItNow {
+            twseDailyMI()
+        } else if let timeStocksDownloaded = defaults.timeStocksDownloaded {
+            let days = twDateTime.now().timeIntervalSince(timeStocksDownloaded) / 86400
+            if days < 0 || days > 10 {    //10天更新一次
+                twseDailyMI()
+            } else {
+                simLog.addLog("stocks list 上次：\(twDateTime.stringFromDate(timeStocksDownloaded,format: "yyyy/MM/dd HH:mm:ss")), next in \(String(format:"%.1f",10 - days))d")
+            }
+        } else {
+            twseDailyMI()
+        }
+    }
+
+    @MainActor func downloadTrades(
+        _ stocks: [Stock],
+        requestAction: simAction? = nil,
+        allStocks: [Stock]? = nil,
+        completion: (() -> Void)? = nil
+    ) {
+        if let action = requestAction {
+            self.runRequest(
+                stocks,
+                action: action,
+                allStocks: allStocks,
+                completion: completion
+            )
+        } else {
+            let now = twDateTime.now()
+            let last1332 = twDateTime.time1330(twDateTime.yesterday(now), delayMinutes: 2)
+            let time1332 = twDateTime.time1330(now, delayMinutes: 2)
+            let time0858 = twDateTime.time0900(now, delayMinutes: -2)
+            if timeTradesUpdated > time1332 {
+                simLog.addLog("上次更新是今天收盤之後。")
+                self.progressNotify(-9)
+            } else if (isOffDay && twDateTime.isDateInToday(timeTradesUpdated, asOf: now)) {
+                simLog.addLog("休市日且今天已更新。")
+                self.progressNotify(-9)
+            } else if timeTradesUpdated > last1332 && now < time0858 {
+                simLog.addLog("今天還沒開盤且上次更新是昨收盤後。")
+                self.progressNotify(-9)
+                self.setupTimer(allStocks ?? stocks)
+            } else {
+                self.runRequest(allStocks ?? stocks, action: (realtime ? .realtime : .newTrades))
+            }
+        }
+    }
+
+    private let allGroup:DispatchGroup = DispatchGroup()
+    //這是stocks共用的group，等候全部的背景作業完成時通知主畫面
+    private let twseGroup:DispatchGroup = DispatchGroup() //這是控制twse依序下載以避免同時多條連線被拒
+    private var stockAction:String = ""
+    private(set) var isRequestActive = false
+    @MainActor private func progressNotify(_ increase:Int = 0) {
+        DispatchQueue.main.async {
+            if increase >= 0 {
+                self.stockProgress += (self.stockProgress < self.stockCount ? increase : 0)
+                let message = OperationProgress.message(position: self.stockProgress,
+                    total: self.stockCount, self.stockAction)
+                NotificationCenter.default.post(name: Notification.Name("requestRunning"), object: nil, userInfo: ["msg":message])  //通知股群清單計算的進度
+            } else if increase < -1 {   //不用更新股價，pass!
+                NotificationCenter.default.post(name: Notification.Name("requestRunning"), object: nil, userInfo: ["msg":"pass!"])
+            } else {    //股價更新完畢，解除UI「背景作業中」的提示
+                NotificationCenter.default.post(name: Notification.Name("requestRunning"), object: nil, userInfo: ["msg":""])
+            }
+        }
+    }
+
+    @MainActor private func runRequest(
+        _ stocks: [Stock],
+        action: simAction = .realtime,
+        allStocks: [Stock]? = nil,
+        completion: (() -> Void)? = nil
+    ) {
+        if hasPendingDataRecalculation(in: stocks) {
+            simLog.addLog(
+                "\(action) 暫停：尚未完成正式資料重算。"
+            )
+            requiredDataRuleMigrationRequest?(stocks)
+            completion?()
+            return
+        }
+        guard !isRequestActive else {
+            simLog.addLog("已有股價下載或重算作業，略過重複要求。")
+            completion?()
+            return
+        }
+        guard !calendarRequestPending else {
+            simLog.addLog("TWSE 休市日曆查詢中，略過重複更新。")
+            nextInterval = 30
+            completion?()
+            return
+        }
+        isRequestActive = true
+        calendarRequestPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await refreshTradingCalendar()
+            calendarRequestPending = false
+            performRunRequest(
+                stocks,
+                action: action,
+                allStocks: allStocks,
+                completion: completion
+            )
+        }
+    }
+
+    @MainActor private func performRunRequest(
+        _ stocks: [Stock],
+        action: simAction = .realtime,
+        allStocks: [Stock]? = nil,
+        completion: (() -> Void)? = nil
+    ) {
+        self.stockCount = stocks.count
+        simLog.addLog("\(action)(\(stocks.count)) " + twDateTime.stringFromDate(timeTradesUpdated, format: "上次：yyyy/MM/dd HH:mm:ss") + (isOffDay ? " 今天休市" : " \(self.isMarketingTime ? "盤中待續" : "已收盤")"))
+        if self.stockProgress > 0 {
+            simLog.addLog("\t前查價未完？？？(\(self.stockProgress)/\(self.stockCount))")
+            self.nextInterval = 30
+            self.isRequestActive = false
+            self.progressNotify(-9)
+            completion?()
+            return
+        }
+        if netConnect.isNotOK() {
+            simLog.addLog("暫停查價：網路未連線。")
+            self.isRequestActive = false
+            self.progressNotify(-9)
+            completion?()
+            return
+        }
+//        self.twseCount = 0
+        self.stockProgress = (action == .realtime && self.realtime) ? 0 : 1
+        if action == .realtime && self.realtime {
+            for stock in stocks {
+                allGroup.enter()
+                self.stockAction = (isOffDay ? "休市日" : "查詢盤中價")
+                let op = BlockOperation { [weak self] in
+                    guard let self else { return }
+                    // Capture a stable identifier to avoid non-Sendable capture warnings
+                    let sId = stock.sId
+                    Task { @MainActor in
+                        // Use the original stock reference only on the main actor where it's safe
+                        // Verify id to ensure we're still operating on the intended stock if needed
+                        if stock.sId == sId {
+                            self.yahooQuote(stock)
+                        } else {
+                            // Fallback: if identity changed, try to fetch by id and proceed if found
+                            if let fetched = try? Stock.fetch(in: self.context, sId: [sId]).first {
+                                self.yahooQuote(fetched)
+                            }
+                        }
+                    }
+                }
+                operation.serialQueue.addOperation(op)
+
+//                operation.serialQueue.addOperation { [weak self] in
+//                    guard let strongSelf = self else { return }
+//                    let capturedStock = stock
+//                    Task { @MainActor in
+//                        strongSelf.yahooQuote(capturedStock)
+//                    }
+//                }
+            }
+        } else {
+            // Publish the current subject before work. One task owns the entire
+            // sequence so yielding for UI rendering cannot advance another stock.
+            allGroup.enter()
+            Task { @MainActor in
+                await self.recalculateExistingStocks(stocks, action: action)
+                self.allGroup.leave()
+            }
+        }
+        allGroup.notify(queue: .main) {
+            self.stockProgress = 0
+            self.stockAction = ""
+            self.isRequestActive = false
+            if  action != .realtime || twDateTime.inMarketingTime() || !self.isMarketingTime {
+                self.timeTradesUpdated = twDateTime.now() //收盤後仍有可能是剛睡醒的收盤前價格？那就維持前timeTradesUpdated不能動
+            }
+            defaults.setTimeTradesUpdated(self.timeTradesUpdated,)
+            simLog.addLog("\(self.isOffDay ? "休市日" : "完成") \(action)\(self.isOffDay ? "" : "(\(stocks.count))") \(twDateTime.stringFromDate(self.timeTradesUpdated, format: "HH:mm:ss")) \(self.isMarketingTime ? "盤中待續" : "已收盤")")
+            self.progressNotify(-1) //解除UI「背景作業中」的提示
+            completion?()
+//            DispatchQueue.main.async {
+//                NotificationCenter.default.post(name: Notification.Name("requestRunning"), object: nil, userInfo: ["msg":""])  //解除UI「背景作業中」的提示
+//            }
+            if self.realtime{
+                self.setupTimer(allStocks ?? stocks, timeInterval: self.nextInterval)
+            }
+        }
+    }
+
+    /// Manual intent is already saved with its S boundary. This local lane must
+    /// never enter the price/calendar dispatcher, reset its timer, or recover
+    /// another stock. The UI owns any independently queued price request.
+    private(set) var manualRecalculationTask: Task<Void, Never>?
+    private var manualRecalculationID: UUID?
+
+    @MainActor func recalculateManualInput(_ stock: Stock, completion: @escaping (String?) -> Void = { message in
+        if let message { simLog.addLog(message) }
+    }) {
+        let previous = manualRecalculationTask
+        let id = UUID()
+        manualRecalculationID = id
+        manualRecalculationTask = Task { @MainActor in
+            defer {
+                if self.manualRecalculationID == id {
+                    self.manualRecalculationTask = nil
+                    self.manualRecalculationID = nil
+                }
+            }
+            await previous?.value
+            // Legacy callers may arrive during an independent price request.
+            // Keep the saved intent queued without changing that request's scope.
+            while self.isRequestActive && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            guard !Task.isCancelled else {
+                completion("操作已保存，重算已中斷；本股仍待重算")
+                return
+            }
+            self.isRequestActive = true
+            let originalLiveContext = self.liveMarketContext
+            var message: String?
+            do {
+                await Task.yield()
+                if Task.isCancelled {
+                    message = "操作已保存，重算已中斷；本股仍待重算"
+                } else if self.hasPendingDataRuleMigration(in: [stock]) {
+                    message = "操作已保存，本股尚待資料規則更新"
+                } else {
+                    let now = twDateTime.now()
+                    if self.liveMarketContext == nil,
+                       let latest = try Trade.last(in: self.context, for: stock),
+                       latest.simMarketIsProvisional,
+                       twDateTime.isSameDay(latest.dateTime, now),
+                       let previous = await self.latestCompletedTWSETradingDay(asOf: twDateTime.startOfDay(now)) {
+                        // This lookup only reads the existing calendar snapshot.
+                        self.liveMarketContext = .init(asOf: now, previousTradingDay: previous)
+                    }
+                    _ = try await self.recoverOrMigrateRecalculationState(for: stock)
+                    if self.hasPendingDataRecalculation(in: [stock]) || Task.isCancelled {
+                        message = self.lastRecalculationTrace.simulationDependencyIssue?.statusText
+                            ?? "操作已保存，本股仍有資料待補齊或重算"
+                    } else {
+                        // A pending dependency must never enter P10's recovery
+                        // callback. Valid scenarios use existing prices only.
+                        self.runP10([stock])
+                    }
+                }
+            } catch {
+                message = "操作已保存，重算失敗，保留待辦：\(error.localizedDescription)"
+            }
+            self.liveMarketContext = originalLiveContext
+            self.isRequestActive = false
+            completion(message)
+        }
+    }
+
+    @MainActor func recalculateExistingStocks(_ stocks: [Stock], action: simAction) async {
+        let originalLiveContext = liveMarketContext
+        let now = twDateTime.now()
+        if liveMarketContext == nil, stocks.contains(where: { stock in
+            guard let latest = try? Trade.last(in: context, for: stock) else { return false }
+            return latest.simMarketIsProvisional && twDateTime.startOfDay(latest.dateTime) == twDateTime.startOfDay(now)
+        }), let previous = await latestCompletedTWSETradingDay(asOf: twDateTime.startOfDay(now)) {
+            liveMarketContext = .init(asOf: now, previousTradingDay: previous)
+        }
+        defer { liveMarketContext = originalLiveContext }
+        stockCount = stocks.count
+        let stage: String
+        switch action {
+        case .newTrades, .allTrades, .tUpdateAll: stage = "正在重算技術值與模擬"
+        default: stage = "正在重算模擬"
+        }
+        for (index, stock) in stocks.enumerated() {
+            stockProgress = index + 1
+            let message = OperationProgress.message(position: index + 1, total: stocks.count,
+                "\(stock.sId) \(stock.sName) \(stage)")
+            NotificationCenter.default.post(name: Notification.Name("requestRunning"),
+                object: nil, userInfo: ["msg": message])
+            await Task.yield()
+            technicalUpdate(stock: stock, action: action)
+            runP10([stock])
+        }
+    }
+
+    @MainActor func setupTimer(_ stocks:[Stock], timeInterval:TimeInterval?=nil, asOf now: Date = twDateTime.now()) {
+        // Local recalculation still reaches this legacy completion hook. In
+        // the App, every subsequent price tick belongs to the daily pipeline.
+        if automaticYahooUpdateRequest != nil {
+            scheduleIntradayYahooUpdates(stocks, asOf: now)
+            return
+        }
+        self.invalidateTimer()
+        self.timer = Timer.scheduledTimer(withTimeInterval: (timeInterval ?? self.marketTimeInterval), repeats: false) {_ in
+            self.runRequest(stocks, action: .realtime)
+        }
+        if let t = self.timer, t.isValid {
+            simLog.addLog("timer scheduled in " + String(format:"%.1fs",t.fireDate.timeIntervalSince(twDateTime.now())))
+        }
+    }
+
+    @MainActor func invalidateTimer() {
+        self.nextInterval = nil
+        if let t = self.timer, t.isValid {
+            t.invalidate()
+            self.timer = nil
+            simLog.addLog("timer invalidated.")
+        }
+    }
+
+    var hasScheduledPriceUpdate: Bool {
+        timer?.isValid == true
+    }
+
+
+
+    @MainActor func stocksRequiringRecalculation(in stocks: [Stock],
+                                      readSession: OfficialPriceReadSession? = nil) -> [Stock] {
+        stocks.filter { stock in
+            if readSession?.ledger.hasCompletedWork(stock) == true { return false }
+            guard let trades = try? (readSession?.stockTrades(stock)
+                ?? Trade.fetchCalculationWindow(in: context, for: stock)) else {
+                // Let recovery report the fetch failure and keep realtime blocked.
+                return true
+            }
+            let visible = trades.filter {
+                $0.dateTime >= twDateTime.startOfDay(stock.dateRequestStart)
+                    && $0.priceClose.isFinite && $0.priceClose > 0
+            }
+            stock.installCalculationWindow(from: visible)
+            return RecalculationRequirements(stock: stock, trades: visible).isPending
+        }
+    }
+
+    @discardableResult
+    @MainActor func recoverOrMigrateRecalculationState(
+        for stock: Stock,
+        readSession: OfficialPriceReadSession? = nil,
+        onProgress: ((String) -> Void)? = nil
+    ) async throws -> UserActionRecalculationSummary {
+        if readSession?.ledger.hasCompletedWork(stock) == true { return UserActionRecalculationSummary() }
+        let trades = try readSession?.stockTrades(stock).filter { $0.priceClose.isFinite && $0.priceClose > 0 }
+            ?? Trade.fetchCalculationWindow(in: context, for: stock)
+        guard !trades.isEmpty else { return UserActionRecalculationSummary() }
+
+        let needs = RecalculationRequirements(stock: stock, trades: trades)
+        let previousTechnicalVersion = stock.technicalStateVersion
+        let previousSimulationVersion = stock.simulationStateVersion
+        if needs.isPending {
+            if needs.technicalMigration || needs.technicalVersionMigration
+                || needs.volumeStatisticsMigration {
+                onProgress?(
+                    "正在更新新版技術與模擬資料"
+                    + "（T\(previousTechnicalVersion)/S\(previousSimulationVersion)"
+                    + " → \(Self.dataRuleVersion)）"
+                )
+            } else if needs.simulationMigration {
+                onProgress?(
+                    "正在套用新版模擬規則"
+                    + "（S\(previousSimulationVersion) → S\(Self.currentSimulationStateVersion)）"
+                )
+            } else if needs.completedHistoryReplay {
+                onProgress?("歷史已確認，正在完整滾動重算技術值與模擬")
+            } else if needs.historyRebuild {
+                onProgress?(needs.technicalHistoryRebuild
+                    ? "正在完整重算技術值與模擬"
+                    : "正在完整重算模擬")
+            } else {
+                onProgress?("正在恢復未完成的資料重算")
+            }
+            // The migration runs synchronously on the model context's actor.
+            // Yield once after publishing progress so SwiftUI can render the
+            // recalculation status before the main actor begins the full pass.
+            await Task.yield()
+            // Re-enter through the read session after yielding: a saved source
+            // change can have invalidated the earlier window while UI rendered.
+            let pendingRows = context.insertedModelsArray + context.changedModelsArray + context.deletedModelsArray
+            let mayHaveUnsavedTrades = pendingRows.contains { ($0 as? Trade)?.stock === stock }
+            let current: [Trade]
+            if let readSession, !mayHaveUnsavedTrades {
+                let lower = twDateTime.startOfDay(stock.dateRequestStart)
+                current = try readSession.stockTrades(stock).filter {
+                    !$0.isDeleted && $0.dateTime >= lower && $0.priceClose.isFinite && $0.priceClose > 0
+                }
+            } else {
+                current = try Trade.fetchCalculationWindow(in: context, for: stock)
+            }
+            stock.installCalculationWindow(from: current)
+            let needs = RecalculationRequirements(stock: stock, trades: current)
+            guard needs.isPending else { return UserActionRecalculationSummary() }
+            let previousTechnicalVersion = stock.technicalStateVersion
+            let previousSimulationVersion = stock.simulationStateVersion
+            let plan = RecalculationPlan(
+                technical: needs.completedHistoryReplay || needs.technicalHistoryRebuild || needs.technicalMigration || needs.technicalVersionMigration
+                    || needs.volumeStatisticsMigration
+                    ? .all
+                    : stock.technicalDirtyFrom.map { .from($0) } ?? .none,
+                simulation: needs.completedHistoryReplay || needs.historyRebuild || needs.technicalVersionMigration || needs.simulationMigration
+                    ? .all
+                    : stock.simulationDirtyFrom.map { .from($0) } ?? .none,
+                resetDerivedSimulationState: needs.completedHistoryReplay || needs.technicalVersionMigration
+                    || needs.simulationMigration
+                    || stock.simulationDirtyFrom != nil,
+                resumePendingTechnicalWork: true
+            )
+            // Each actual T/S writer initializes only the range it can finish.
+            // Pre-clearing the whole window would erase a missing-dependency
+            // S tail, or persist cleared results after cancellation at the yield.
+            let trace: RecalculationTrace
+            do {
+                trace = try recalculate(stock: stock, plan: plan, verifiedWindow: current)
+            } catch {
+                if needs.historyRebuild {
+                    // A failed save must not expose partially rebuilt results
+                    // or lose the durable retry boundary in this process.
+                    StockHistory.invalidate(stock, technical: needs.technicalHistoryRebuild)
+                    stock.technicalStateVersion = previousTechnicalVersion
+                    stock.simulationStateVersion = previousSimulationVersion
+                }
+                throw error
+            }
+            let resultText: String
+            if let issue = trace.simulationDependencyIssue {
+                let day = trace.blockedSimulationDate.map { twDateTime.stringFromDate($0) + "起" } ?? ""
+                resultText = "已計算可用資料；\(day)\(issue.statusText)"
+            } else if !stock.calculationWindow.hasSimulationDates {
+                resultText = "技術數值已計算；尚未滿一年，沒有可模擬日期"
+            } else {
+                resultText = "可用範圍重算完成"
+            }
+            onProgress?(resultText)
+            simLog.addLog("\(stock.sId)\(stock.sName) \(resultText)："
+                + "T\(previousTechnicalVersion)/S\(previousSimulationVersion)"
+                + " → T\(stock.technicalStateVersion)/S\(stock.simulationStateVersion)")
+            return trace.userActions
+        }
+        return UserActionRecalculationSummary()
+    }
+
+    @MainActor func pendingMigrationUserActions(in stocks: [Stock]) -> (stocks: Int, actions: Int) {
+        var stockCount = 0
+        var actionCount = 0
+        for stock in stocks where stock.technicalStateVersion < Self.currentTechnicalStateVersion
+            || stock.simulationStateVersion < Self.currentSimulationStateVersion {
+            let actions = (try? Trade.fetchUserActions(for: stock, in: context)) ?? []
+            let count = actions.reduce(into: 0) { total, trade in
+                total += trade.simReversed == "" ? 0 : 1
+                total += trade.simInvestByUser == 0 ? 0 : 1
+            }
+            guard count > 0 else { continue }
+            stockCount += 1
+            actionCount += count
+        }
+        return (stockCount, actionCount)
+    }
+
+    @MainActor func hasPendingDataRuleMigration(in stocks: [Stock]) -> Bool {
+        stocks.contains {
+            $0.technicalStateVersion < Self.currentTechnicalStateVersion
+                || $0.simulationStateVersion < Self.currentSimulationStateVersion
+        }
+    }
+
+    @MainActor func hasPendingDataRecalculation(in stocks: [Stock]) -> Bool {
+        stocks.contains {
+            $0.technicalStateVersion < Self.currentTechnicalStateVersion
+                || $0.simulationStateVersion < Self.currentSimulationStateVersion
+                || $0.technicalDirtyFrom != nil
+                || $0.simulationDirtyFrom != nil
+        }
+    }
+
+    @MainActor func technicalUpdate (stock:Stock, action:simAction) {
+        if action == .realtime {
+            do {
+                guard let last = try Trade.last(in: context, for: stock) else { return }
+                _ = try recalculate(stock: stock, plan: RecalculationPlan(
+                    technical: .from(last.dateTime), simulation: .none))
+            } catch {
+                simLog.addLog("\(stock.sId) 盤中重算保存失敗，保留待辦：\(error)")
+            }
+            return
+        }
+
+        let plan: RecalculationPlan
+        switch action {
+        case .newTrades:
+            // Legacy callers do not provide a change set, so retain the safe full pass.
+            plan = RecalculationPlan(technical: .all, simulation: .all, resetDerivedSimulationState: true)
+        case .allTrades:
+            plan = RecalculationPlan(technical: .all, simulation: .all, resetDerivedSimulationState: true)
+        case .tUpdateAll:
+            plan = RecalculationPlan(
+                technical: .all,
+                simulation: .all,
+                resetDerivedSimulationState: true
+            )
+        /*
+        // RETIRED: The old simTesting action limited each live-stock run to
+        // three years without saving. InternalBacktestReport now supplies the
+        // period and isolated store directly.
+        case .simTesting:
+            plan = RecalculationPlan(
+                technical: .none,
+                simulation: .all,
+                resetPolicy: .clearUserActions,
+                resetDerivedSimulationState: true,
+                saveResults: false,
+                simulationEnd: twDateTime.calendar.date(
+                    byAdding: .year,
+                    value: 3,
+                    to: stock.dateStart
+                )
+            )
+        */
+        case .simUpdateAll:
+            plan = RecalculationPlan(
+                technical: .none,
+                simulation: .all,
+                resetDerivedSimulationState: true
+            )
+        case .simUpdateFrom(let date):
+            plan = RecalculationPlan(
+                technical: .none,
+                simulation: .from(date)
+            )
+        case .simResetAll:
+            plan = RecalculationPlan(
+                technical: .none,
+                simulation: .all,
+                resetDerivedSimulationState: true
+            )
+        case .TWSE, .realtime:
+            plan = .none
+        }
+
+        do {
+            let trace = try recalculate(stock: stock, plan: plan)
+            let tradesCount = (try? Trade.fetch(in: context, for: stock).count) ?? 0
+            let progress = self.progressTWSE ?? self.stockProgress
+            let count = self.countTWSE ?? self.stockCount
+            simLog.addLog("(\(progress)/\(count))\(stock.sId)\(stock.sName) 歷史價\(tradesCount)筆" + (trace.technicalDates.isEmpty ? "" : "/技術\(trace.technicalDates.count)筆") + (trace.simulationDates.isEmpty ? "" : "/模擬\(trace.simulationDates.count)筆") + " \(action)")
+        } catch {
+            simLog.addLog("\(stock.sId)\(stock.sName) 重算失敗：\(error)")
+        }
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    @MainActor
+    private(set) var p10ExecutionCount = 0
+    @MainActor private func runP10(_ stocks: [Stock], asOf: Date = twDateTime.now(),
+                        testingScenarioMath: Bool = false, readSession: OfficialPriceReadSession? = nil) {
+        let ledger = UpdateWorkLedger.shared(in: context)
+        ledger.refresh()
+        let eligibleStocks = stocks.filter { stock in
+            guard testingScenarioMath || ((try? Trade.last(in: context, for: stock)).map {
+                IntradayScenarioPolicy.permits($0, asOf: asOf)
+            } == true) else {
+                if stock.p10Date != nil || stock.p10Action != nil { stock.p10Reset() }
+                return false
+            }
+            return true
+        }
+        if eligibleStocks.isEmpty { try? context.save(); return }
+        let pendingDataStocks = eligibleStocks.filter { hasPendingDataRecalculation(in: [$0]) }
+        guard pendingDataStocks.isEmpty else {
+            simLog.addLog(
+                "P10 暫停：\(pendingDataStocks.count) 檔尚未完成正式資料重算。"
+            )
+            requiredDataRuleMigrationRequest?(pendingDataStocks)
+            return
+        }
+        for stock in eligibleStocks {
+            guard let quote = try? Trade.last(in: context, for: stock) else { continue }
+            if !testingScenarioMath && ledger.hasP10(stock, quote: quote) { continue }
+            let rows = (try? ledger.scenarioRows(for: stock, quote: quote, asOf: asOf,
+                loadedWindow: { readSession?.cachedScenarioWindow(for: stock) })) ?? []
+            let p10 = calculatePriceScenarios(stock, trades: rows) { p10ExecutionCount += 1 }
+            if let action = p10.action {
+                stock.p10Action = p10.action
+                stock.p10Date = p10.date
+                stock.p10L = p10.L.joined(separator: "|")
+                stock.p10H = p10.H.joined(separator: "|")
+                stock.p10Rule = p10.rule
+                try? self.context.save()
+                simLog.addLog("P10:\(stock.sId)\(stock.sName):\(action)(L\(p10.L.count),H\(p10.H.count))")
+            } else if stock.p10Action != nil {
+                stock.p10Reset()
+                try? self.context.save()
+            }
+            // This includes the valid result "no nearby action". A failed save
+            // cannot certify or reuse the restored formal state.
+            do {
+                try context.save()
+                ledger.refresh()
+                if p10.date != nil { ledger.rememberP10(stock, quote: quote) }
+            } catch { simLog.addLog("P10 保存失敗，未建立重用紀錄：\(error)") }
+        }
+
+    }
+
+#if DEBUG
+    @MainActor
+    func runP10ForTesting(_ stocks: [Stock]) {
+        // Historical fixtures exercise the mathematics/restoration separately
+        // from production eligibility, which has its own clocked tests.
+        runP10(stocks, testingScenarioMath: true)
+    }
+#endif
+
+
+    @MainActor private func twseDailyMI() {
+        if netConnect.isNotOK() {
+            simLog.addLog("放棄代號更新：網路未連線。")
+            return
+        }
+        //        let y = calendar.component(.Year, fromDate: qDate) - 1911
+        //        let m = calendar.component(.Month, fromDate: qDate)
+        //        let d = calendar.component(.Day, fromDate: qDate)
+        //        let YYYMMDD = String(format: "%3d/%02d/%02d", y,m,d)
+        //================================================================================
+        //從當日收盤行情取股票代號名稱
+        //2017-05-24因應TWSE網站改版變更查詢方式為URLRequest
+        //https://www.twse.com.tw/exchangeReport/MI_INDEX?response=csv&date=20170523&type=ALLBUT0999
+
+        let url = URL(string: "https://www.twse.com.tw/exchangeReport/MI_INDEX?response=csv&type=ALLBUT0999")
+        let urlRequest = URLRequest(url: url!,timeoutInterval: 30)
+
+        let task = URLSession.shared.dataTask(with: urlRequest, completionHandler: {(data, response, error) in
+            if error == nil {
+                let big5 = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.dosChineseTrad.rawValue))
+                if let downloadedData = String(data:data!, encoding:String.Encoding(rawValue: big5)) {
+
+                    /* csv檔案的內容是混合格式：
+                     2016年07月19日大盤統計資訊
+                     "指數","收盤指數","漲跌(+/-)","漲跌點數","漲跌百分比(%)"
+                     寶島股價指數,10452.88,+,26.8,0.26
+                     發行量加權股價指數,9034.87,+,26.66,0.3
+                     "成交統計","成交金額(元)","成交股數(股)","成交筆數"
+                     "1.一般股票","86290700501","2396982245","807880"
+                     "2.台灣存託憑證","25070276","4935658","1405"
+                     "證券代號","證券名稱","成交股數","成交筆數","成交金額","開盤價","最高價","最低價","收盤價","漲跌(+/-)","漲跌價差","最後揭示買價","最後揭示買量","最後揭示賣價","最後揭示賣量","本益比"
+                     ="0050  ","元大台灣50      ","17045587","2165","1179010803","69.2","69.3","68.8","69.25","+","0.1","69.25","615","69.3","40","0.00"
+                     "1101  ","台泥            ","10196350","5055","362488555","35.55","35.75","35.4","35.6","+","0.1","35.55","122","35.6","152","25.25"
+                     "1102  ","亞泥            ","5021942","3083","144691768","28.7","29","28.55","28.9","+","0.2","28.85","106","28.9","147","27.01"
+
+                     "說明："
+                     */
+
+                    //去掉千分位逗號和雙引號
+                    var textString:String = ""
+                    var quoteCount:Int=0
+                    for e in downloadedData {
+                        if e == "\r\n" {
+                            quoteCount = 0
+                        } else if e == "\"" {
+                            quoteCount = quoteCount + 1
+                        }
+                        if e != "," || quoteCount % 2 == 0 {
+                            textString.append(e)
+                        }
+                    }
+                    textString = textString.replacingOccurrences(of: " ", with: "")   //去空白
+                    textString = textString.replacingOccurrences(of: "\"", with: "")  //去雙引號
+                    textString = textString.replacingOccurrences(of: "\r\n", with: "\n")  //去換行
+
+                    let lines:[String] = textString.components(separatedBy: CharacterSet.newlines) as [String]
+                    var stockListBegins:Bool = false
+                    var allStockCount:Int = 0
+                    for (index, lineText) in lines.enumerated() {
+                        var line:String = lineText
+                        if lineText.first == "=" {
+                            stockListBegins = true
+                        }
+                        if lineText != "" && lineText.contains(",") && lineText.contains(".") && index > 2 && stockListBegins {
+                            if lineText.first == "=" {
+                                line = lineText.replacingOccurrences(of: "=", with: "")   //去首列等號
+                            }
+
+                            let sId = line.components(separatedBy: ",")[0]
+                            let sName = line.components(separatedBy: ",")[1]
+                            let existing = (try? Stock.fetch(in: self.context, sId: [sId])) ?? []
+                            if existing.first == nil {
+                                let s = Stock(sId: sId, sName: sName, group: "", dateFirst: Date.distantFuture, dateStart: Date.distantFuture, simInvestAuto: 0, simInvestExceed: 0, simInvestUser: 0, simMoneyBase: 0, simMoneyLacked: false, simReversed: false)
+                                self.context.insert(s)
+                            }
+                            allStockCount += 1
+                        }   //if line != ""
+                    } //for
+                    try? self.context.save()
+                    defaults.setTimeStocksDownloaded()
+                    simLog.addLog("twseDailyMI(ALLBUT0999): \(allStockCount)筆")
+                }   //if let downloadedData
+            } else {  //if error == nil
+                defaults.remove("timeStocksDownloaded")
+                simLog.addLog("twseDailyMI(ALLBUT0999) error:\(String(describing: error))")
+            }
+        })
+        task.resume()
+    }
+
+    @MainActor private func yahooHistory( _ stock:Stock, dateStart:Date, dateEnd:Date, group:DispatchGroup) {
+        group.enter()
+        let p1 = Int(dateStart.timeIntervalSince1970)
+        let p2 = Int(dateEnd.timeIntervalSince1970)
+        let url = URL(string: "https://query1.finance.yahoo.com/v7/finance/download/\(stock.sId).TW?period1=\(p1)&period2=\(p2)&interval=1d&events=history&includeAdjustedClose=true" )
+        let urlRequest = URLRequest(url: url!,timeoutInterval: 30)
+        let task = URLSession.shared.dataTask(with: urlRequest, completionHandler: {(data, response, error) in
+            if error == nil {
+                if let downloadedData = String(data:data!, encoding:.utf8) {
+
+                    /* csv檔案的內容：
+                     Date,Open,High,Low,Close,Adj Close,Volume
+                     2019-02-11,36.700001,36.950001,35.950001,36.450001,26.204914,12349555
+                     2019-02-12,36.450001,37.349998,36.250000,37.299999,26.816002,9301127
+                     */
+
+                    let lines:[String] = downloadedData.components(separatedBy: CharacterSet.newlines) as [String]
+
+                    if lines.count > 2 {
+                        var count:Int = 0
+                        for (index, line) in lines.enumerated() {
+                            if index < 2 {
+                                continue
+                            }
+
+                            let column = line.components(separatedBy: ",")
+                            guard column.count >= 7 else {
+                                simLog.addLog("\(stock.sId)\(stock.sName) yahoo 歷史價欄位不足：\(line)")
+                                continue
+                            }
+                            if let dt = twDateTime.dateFromString(column[0],format: "yyyy-MM-dd") {
+                                if let close = YahooValueParser.price(column[4]),
+                                   let open = YahooValueParser.price(column[1]),
+                                   let high = YahooValueParser.price(column[2]),
+                                   let low = YahooValueParser.price(column[3]),
+                                   let volume = YahooValueParser.volume(column[6]) {
+                                    let trade = try? Trade.ensureTrade(in: self.context, for: stock, on: dt)
+                                    if let trade {
+                                        trade.dateTime = twDateTime.time1330(dt)
+                                        trade.priceClose = close
+
+                                        trade.priceOpen = open
+                                        trade.priceHigh = high
+                                        trade.priceLow  = low
+                                        // Yahoo historical CSV reports shares;
+                                        // Trade.volumeClose is stored in lots.
+                                        trade.volumeClose = volume / 1000
+                                        trade.dataSource   = "yahoo"
+                                        count += 1
+
+                                        if stock.dateFirst > dt {
+                                            stock.dateFirst = dt
+                                        }
+                                    }
+                                } else {
+                                    simLog.addLog("\(stock.sId)\(stock.sName) yahoo 歷史價含無效數值：\(line)")
+                                }   //if let close
+                            }   //if let dt
+
+                        }   //for
+                        try? self.context.save()
+                        simLog.addLog("\(stock.sId)\(stock.sName) yahoo \(twDateTime.stringFromDate(dateStart)) \(count)筆")
+                    } else {  //if lines.count > 2
+                        simLog.addLog("\(stock.sId)\(stock.sName) yahoo \(twDateTime.stringFromDate(dateStart)) no data")
+                    } // if lines.count
+                }
+            }
+            group.leave()
+        })
+        task.resume()
+    }
+
+    @MainActor private func cnyesLegacy(_ stock:Stock, ymdStart:String, ymdEnd:String, cnyesGroup:DispatchGroup, action: simAction) {
+        cnyesGroup.enter()
+        let url = URL(string: "https://www.cnyes.com/twstock/ps_historyPrice.aspx?code=\(stock.sId)&ctl00$ContentPlaceHolder1$startText=\(ymdStart)&ctl00$ContentPlaceHolder1$endText=\(ymdEnd)")
+        let urlRequest = URLRequest(url: url!,timeoutInterval: 30)
+        let task = URLSession.shared.dataTask(with: urlRequest, completionHandler: {(data, response, error) in
+            if error == nil {
+                if let downloadedData = String(data:data!, encoding:.utf8) {
+
+                    let leading     = "<tr class=\'thbtm2\'>\r\n    <th>日期</th>\r\n    <th>開盤</th>\r\n    <th>最高</th>\r\n    <th>最低</th>\r\n    <th>收盤</th>\r\n    <th>漲跌</th>\r\n    <th>漲%</th>\r\n    <th>成交量</th>\r\n    <th>成交金額</th>\r\n    <th>本益比</th>\r\n    </tr>\r\n    "
+                    let trailing    = "\r\n</table>\r\n</div>\r\n  <!-- tab:end -->\r\n</div>\r\n<!-- bd3:end -->"
+                    if let findRange = downloadedData.range(of: leading+"(.+)"+trailing, options: .regularExpression) {
+                        let startIndex = downloadedData.index(findRange.lowerBound, offsetBy: leading.count)
+                        let endIndex = downloadedData.index(findRange.upperBound, offsetBy: 0-trailing.count)
+                        let textString = downloadedData[startIndex..<endIndex].replacingOccurrences(of: "</td></tr>", with: "\n").replacingOccurrences(of: "<tr><td class=\'cr\'>", with: "").replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "</td><td class=\'rt\'>", with: ",").replacingOccurrences(of: "</td><td class=\'rt r\'>", with: ",").replacingOccurrences(of: "</td><td class=\'rt g\'>", with: ",")
+                        //日期,開盤,最高,最低,收盤,漲跌,漲%,成交量,交金額,本益比
+                        //2017/06/22,217.00,218.00,216.50,218.00,2.50,1.16%,24228,5268473,15.83
+                        //2017/06/21,216.00,217.00,214.50,215.50,-1.00,-0.46%,44826,9673307,15.65
+                        //2017/06/20,215.00,218.00,214.50,216.50,3.50,1.64%,28684,6208332,15.72
+                        var lines:[String] = textString.components(separatedBy: CharacterSet.newlines) as [String]
+                        if lines.last == "" {
+                            lines.removeLast()
+                        }
+                        var tradesCount:Int = 0
+                        var firstDate:Date = Date.distantFuture
+                        for line in lines.reversed() {
+                            if let dt0 = twDateTime.dateFromString(line.components(separatedBy: ",")[0]) {
+                                let dateTime = twDateTime.time1330(dt0)
+                                if let close = Double(line.components(separatedBy: ",")[4]) {
+                                    if close > 0 {
+                                        if dt0 < firstDate {
+                                            firstDate = dt0
+                                        }
+                                        if let trade = try? Trade.ensureTrade(in: self.context, for: stock, on: dt0) {
+                                            if trade.dataSource != "TWSE" {
+                                                trade.dateTime = dateTime
+                                                trade.priceClose = close
+                                                if let open = Double(line.components(separatedBy: ",")[1]) {
+                                                    trade.priceOpen = open
+                                                }
+                                                if let high = Double(line.components(separatedBy: ",")[2]) {
+                                                    trade.priceHigh = high
+                                                }
+                                                if let low  = Double(line.components(separatedBy: ",")[3]) {
+                                                    trade.priceLow = low
+                                                }
+                                                if let volume  = Double(line.components(separatedBy: ",")[7]) {
+                                                    trade.volumeClose = volume
+                                                }
+                                                trade.dataSource = "cnyes"
+                                                tradesCount += 1
+                                            }
+                                        }
+                                    }
+                                }   //if let close
+                            }   //if let dt0
+                        }   //for
+                        if tradesCount > 0 {
+                            simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) cnyes \(ymdStart)~\(ymdEnd) 有效\(tradesCount)筆/全部\(lines.count)筆")
+                            try? self.context.save()
+                            if twDateTime.stringFromDate(stock.dateFirst) == ymdStart && firstDate > stock.dateFirst {
+                                DispatchQueue.main.async {
+                                    stock.dateFirst = firstDate
+//                                    stock.save()
+                                }
+                            }
+                        } else {
+                            simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) cnyes \(ymdStart)~\(ymdEnd) 全部\(lines.count)筆，但無有效交易？")
+                        }
+                    } else {  //if let findRange 有資料無交易故touch
+                        simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) cnyes \(ymdStart)~\(ymdEnd) 解析無交易資料。")
+                    }
+                } else {  //if let downloadedData 下無資料故touch
+                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))cnyes\(stock.sId)\(stock.sName) \(ymdStart)~\(ymdEnd) 下載無資料。")
+                }
+            } else {  //if error == nil 下載有失誤也要touch
+                simLog.addLog("(\(self.stockProgress)/\(self.stockCount))cnyes\(stock.sId)\(stock.sName) \(ymdStart)~\(ymdEnd) 下載有誤 \(String(describing: error))")
+            }
+            cnyesGroup.leave()
+        })
+        task.resume()
+     }
+
+    @MainActor private func cnyesRequest(_ stock:Stock, ymdStart:String, ymdEnd:String, cnyesGroup:DispatchGroup, action:simAction) {
+//        if let dtStart = twDateTime.dateFromString(ymdStart) {
+//            if let dtEnd = twDateTime.dateFromString(ymdEnd) {
+//                self.yahooHistory(stock, dateStart: dtStart, dateEnd: dtEnd, group: cnyesGroup)
+//            }
+//        }
+        self.cnyesLegacy(stock, ymdStart: ymdStart, ymdEnd: ymdEnd, cnyesGroup: cnyesGroup, action: action)
+        return
+    }
+
+    @MainActor private func cnyesPrice(stock:Stock, cnyesGroup:DispatchGroup, action:simAction) -> Bool {
+        var allTrades:Bool = false      //應重頭更新全部的技術值
+        if stock.trades.count == 0 {    //資料庫是空的
+            let ymdS = twDateTime.stringFromDate(stock.dateFirst)
+            let ymdE = twDateTime.stringFromDate()  //今天
+            cnyesRequest(stock, ymdStart: ymdS, ymdEnd: ymdE, cnyesGroup: cnyesGroup, action:action)
+            allTrades = true
+        } else {
+            if let firstTrade = try? stock.firstTrade(in: context) {
+                if firstTrade.stock.dateFirst < firstTrade.date  {    //起日在首日之前
+                    let ymdS = twDateTime.stringFromDate(stock.dateFirst)
+                    let ymdE = twDateTime.stringFromDate(firstTrade.dateTime)
+                    cnyesRequest(stock, ymdStart: ymdS, ymdEnd: ymdE, cnyesGroup: cnyesGroup, action:action)
+                    allTrades = true
+                }
+            }
+            if let lastTrade = try? stock.lastTrade(in: context) {
+                if lastTrade.dateTime < twDateTime.startOfDay()  {    //末日在今天之前
+                    let ymdS = twDateTime.stringFromDate(lastTrade.dateTime)
+                    let ymdE = twDateTime.stringFromDate(twDateTime.startOfDay())
+                    cnyesRequest(stock, ymdStart: ymdS, ymdEnd: ymdE, cnyesGroup: cnyesGroup, action:action)
+                }
+            }
+        }
+        return allTrades
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    @MainActor private func yahooRequest(_ stock:Stock) { //, allGroup:DispatchGroup, twseGroup:DispatchGroup) {
+        if self.isOffDay {
+            self.runP10([stock])
+            allGroup.leave()
+            return
+        }
+        let url = URL(string: "https://tw.stock.yahoo.com/q/q?s=" + stock.sId)
+        var urlRequest = URLRequest(url: url!,timeoutInterval: 30)
+        let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/605.1.12 (KHTML, like Gecko) Version/11.1 Safari/605.1.12"
+        urlRequest.addValue(userAgent, forHTTPHeaderField: "User-Agent")
+//        urlRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+
+        let task = URLSession.shared.dataTask(with: urlRequest, completionHandler: {(data, response, error) in
+            if error == nil {
+                let big5 = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.dosChineseTrad.rawValue))
+                if let downloadedData = String(data:data!, encoding:String.Encoding(rawValue: big5)) {
+
+                    /* sample data
+                     <td width=160 align=right><font color=#3333FF class=tt>　資料日期: 106/04/25</font></td>\n\t</tr>\n    </table>\n<table border=0 cellSpacing=0 cellpadding=\"0\" width=\"750\">\n  <tr>\n    <td>\n      <table border=2 width=\"750\">\n        <tr bgcolor=#fff0c1>\n          <th align=center >股票<br>代號</th>\n          <th align=center width=\"55\">時間</th>\n          <th align=center width=\"55\">成交</th>\n\n          <th align=center width=\"55\">買進</th>\n          <th align=center width=\"55\">賣出</th>\n          <th align=center width=\"55\">漲跌</th>\n          <th align=center width=\"55\">張數</th>\n          <th align=center width=\"55\">昨收</th>\n          <th align=center width=\"55\">開盤</th>\n\n          <th align=center width=\"55\">最高</th>\n          <th align=center width=\"55\">最低</th>\n          <th align=center>個股資料</th>\n        </tr>\n        <tr>\n          <td align=center width=105><a\n\t  href=\"/q/bc?s=2330\">2330台積電</a><br><a href=\"/pf/pfsel?stocklist=2330;\"><font size=-1>加到投資組合</font><br></a></td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>13:11</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap><b>191.0</b></td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>190.5</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>191.0</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap><font color=#ff0000>△1.0\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>23,282</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>190.0</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>190.5</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>191.0</td>\n                <td align=\"center\" bgcolor=\"#FFFfff\" nowrap>189.5</td>\n          <td align=center width=137 class=\"tt\">
+                     */
+
+                    //取日期 -> yDate
+                    let leading = "<td width=160 align=right><font color=#3333FF class=tt>　資料日期: "
+                    let trailing = "</font></td>\n\t</tr>\n    </table>\n<table border=0 cellSpacing=0 cellpadding=\"0\" width=\"750\">\n  <tr>\n    <td>\n      <table border=2 width=\"750\">\n        <tr bgcolor=#fff0c1>\n          <th align=center >股票<br>代號</th>"
+                    if let yDateRange = downloadedData.range(of: leading+"(.+)"+trailing, options: .regularExpression) {
+                        let startIndex = downloadedData.index(yDateRange.lowerBound, offsetBy: leading.count)
+                        let endIndex = downloadedData.index(yDateRange.upperBound, offsetBy: 0-trailing.count)
+                        let yDate = downloadedData[startIndex..<endIndex]
+
+                        let leading = "<td align=\"center\" bgcolor=\"#FFFfff\" nowrap>"
+                        let trailing = "</td>"
+                        let yColumn:[String] = self.matches(for: leading, with: trailing, in: downloadedData)
+                        if yColumn.count >= 9 {
+                            let yTime = yColumn[0]
+                            if let day = twDateTime.dateFromROCString(String(yDate)) {
+                                if let dt1 = twDateTime.strictDateFromString(twDateTime.stringFromDate(day) + " " + yTime, format: "yyyy/MM/dd HH:mm") {
+                                    if !twDateTime.isDateInToday(dt1) {
+                                        simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 非今日資料，略過")
+                                    } else {
+                                        if let close = YahooValueParser.price(yColumn[1], strippingHTML: true),
+                                           let open = YahooValueParser.price(yColumn[6], strippingHTML: true),
+                                           let high = YahooValueParser.price(yColumn[7], strippingHTML: true),
+                                           let low = YahooValueParser.price(yColumn[8], strippingHTML: true),
+                                           let volume = YahooValueParser.volume(yColumn[4], strippingHTML: true) {
+                                            if let trade = try? Trade.ensureTrade(in: self.context, for: stock, on: dt1) {
+                                                let hasAuthoritativeTWSEPrice = trade.dataSource == "TWSE"
+                                                    && trade.priceClose.isFinite
+                                                    && trade.priceClose > 0
+                                                if (dt1 > trade.dateTime || trade.priceClose != close)
+                                                    && !hasAuthoritativeTWSEPrice {
+                                                    self.timeLastTrade = dt1
+                                                    trade.dateTime = dt1
+                                                    trade.priceClose = close
+                                                    trade.priceOpen = open
+                                                    trade.priceHigh = high
+                                                    trade.priceLow  = low
+                                                    trade.volumeClose = volume
+                                                    trade.dataSource   = "yahoo"
+                                                    try? self.context.save() //由simTechnical執行trade.objectWillChange.send()
+                                                    let sName:String? = stock.sName
+                                                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(sName ?? "????") yahoo 成交價 \(String(format:"%.2f ",close))" + twDateTime.stringFromDate(dt1, format: "HH:mm:ss"))
+                                                    self.technicalUpdate(stock: stock, action: .realtime)
+                                                } else {
+                                                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 未更新 \(String(format:"%.2f",close))")
+                                                }
+                                            }
+                                        } else {
+                                            simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 行情含無效數值：\(yColumn.prefix(9))")
+                                        }
+                                    }
+                                }   //if let dt0
+                            }   //if let dt
+                        }   //if yColumn.count >= 9
+                    } else {  //取quoteTime: if let yDateRange
+                        simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：解析無交易資料。")
+                    }
+                }  else { //if let downloadedData =
+                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：下載無資料。")
+                }   //if let downloadedData
+            } else {
+                simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：下載有誤 \(String(describing: error))")
+            }   //if error == nil
+            self.runP10([stock])
+            self.progressNotify(self.stockAction == "查詢盤中價" ? 1 : 0)
+            self.allGroup.leave()
+        })  //let task =
+        task.resume()
+    }
+
+    @MainActor private func matches(for leading: String, with trailing: String, in text: String) -> [String] {
+        do {    //依頭尾正規式切割欄位
+            let regex = try NSRegularExpression(pattern: leading+"([0-9|,.%]+?)"+trailing)
+            let nsString = text as NSString
+            let results = regex.matches(in: text, range: NSRange(location: 0, length: nsString.length))
+            return results.map {nsString.substring(with: $0.range).replacingOccurrences(of: leading, with: "").replacingOccurrences(of: trailing, with: "")}
+        } catch let error {
+            simLog.addLog("(\(self.stockProgress)/\(self.stockCount))yahoo matches：正規式切割欄位失敗 \( error.localizedDescription)\n\(leading)\n\(trailing)\n\(text)")
+            return []
+        }
+    }
+
+    @MainActor private func yahooQuote(
+        _ stock: Stock,
+        participatesInLegacyGroup: Bool = true,
+        forceSimulationRefresh: Bool = false,
+        completion: ((YahooQuoteResult) -> Void)? = nil
+    ) { //, allGroup:DispatchGroup, twseGroup:DispatchGroup) {
+        var didSucceed = false
+        var didUpdate = false
+        let url = URL(string: "https://tw.stock.yahoo.com/quote/" + stock.sId)
+        let urlRequest = URLRequest(url: url!,timeoutInterval: 30)
+        let task = URLSession.shared.dataTask(with: urlRequest, completionHandler: {(data, response, error) in
+            Task { @MainActor in
+            if error == nil {
+                if let downloadedData = String(data:data!, encoding:.utf8) {
+
+                    /* sample data
+                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">開盤</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-up)\">295.0</span></li>
+                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">最高</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-up)\">296.5</span></li>
+                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">最低</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-down)\">289.0</span></li>
+                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">均價</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-up)\">292.9</span></li>
+                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">成交</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px)\">1.02</span></li>
+                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">昨收</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c)\">290.5</span></li>
+                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">漲跌</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-down)\"><span class=\"Mend(4px) Bds(s)\" style=\"border-color:#00ab5e transparent transparent transparent;border-width:7px 5px 0 5px\"></span>0.34%</span></li>
+                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">漲跌</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px) D(f) Ai(c) C($c-trend-down)\"><span class=\"Mend(4px) Bds(s)\" style=\"border-color:#00ab5e transparent transparent transparent;border-width:7px 5px 0 5px\"></span>1.0</span></li>
+                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">總量</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px)\">348</span></li>
+                     <li class=\"price-detail-item H(32px) Mx(10px) D(f) Jc(sb) Ai(c) Bxz(bb) Px(0px) Py(4px) Bdbs(s) Bdbc($bd-primary-divider) Bdbw(1px)\"><span class=\"C(#232a31) Fz(16px)--mobile Fz(14px)\">昨量</span><span class=\"Fw(600) Fz(16px)--mobile Fz(14px)\">1,340</span></li>
+                     */
+
+                    //取日期 -> yDate
+                    let leading = "<time datatime=\""
+                    let trailing = "\">"
+                    if let yDateRange = downloadedData.range(of: leading+"(.+?)"+trailing, options: .regularExpression) {
+                        let startIndex = downloadedData.index(yDateRange.lowerBound, offsetBy: leading.count)
+                        let endIndex = downloadedData.index(yDateRange.upperBound, offsetBy: 0-trailing.count)
+                        let yDate = String(downloadedData[startIndex..<endIndex])
+
+                        if let dt = twDateTime.strictDateFromString(yDate, format: "yyyy/MM/dd HH:mm")
+                            ?? twDateTime.dateFromInternetTimestamp(yDate) {
+                            if dt > twDateTime.now().addingTimeInterval(twDateTime.quoteFutureTolerance) {
+                                simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 日期在未來，略過")
+                            } else {
+                                let rawValues = [
+                                    "成交": YahooValueParser.labeledValue("成交", inHTML: downloadedData),
+                                    "開盤": YahooValueParser.labeledValue("開盤", inHTML: downloadedData),
+                                    "最高": YahooValueParser.labeledValue("最高", inHTML: downloadedData),
+                                    "最低": YahooValueParser.labeledValue("最低", inHTML: downloadedData),
+                                    "總量": YahooValueParser.labeledValue("總量", inHTML: downloadedData)
+                                ]
+                                if let closeRaw = rawValues["成交"] ?? nil,
+                                   let openRaw = rawValues["開盤"] ?? nil,
+                                   let highRaw = rawValues["最高"] ?? nil,
+                                   let lowRaw = rawValues["最低"] ?? nil,
+                                   let volumeRaw = rawValues["總量"] ?? nil,
+                                   let close = YahooValueParser.price(closeRaw),
+                                   let open = YahooValueParser.price(openRaw),
+                                   let high = YahooValueParser.price(highRaw),
+                                   let low = YahooValueParser.price(lowRaw),
+                                   let volume = YahooValueParser.volume(volumeRaw) {
+                                            if let trade = try? Trade.ensureTrade(in: self.context, for: stock, on: dt) {
+                                                let hasAuthoritativeTWSEPrice = trade.dataSource == "TWSE"
+                                                    && trade.priceClose.isFinite
+                                                    && trade.priceClose > 0
+                                                if (dt > trade.dateTime || trade.priceClose != close)
+                                                    && !hasAuthoritativeTWSEPrice {
+                                                    self.timeLastTrade = dt
+                                                    trade.dateTime = dt
+                                                    trade.priceClose = close
+                                                    trade.priceOpen = open
+                                                    trade.priceHigh = high
+                                                    trade.priceLow  = low
+                                                    trade.volumeClose = volume
+                                                    trade.dataSource   = "yahoo"
+                                                    do {
+                                                        // Raw input and downstream responsibility are one save,
+                                                        // including this legacy realtime entry point.
+                                                        try self.persistDirtyState(for: stock, plan: RecalculationPlan(
+                                                            technical: .from(twDateTime.startOfDay(dt)), simulation: .none))
+                                                        didUpdate = true
+                                                        didSucceed = true
+                                                        simLog.addLog("\(stock.sId)\(stock.sName) yahoo 成交價 \(close)")
+                                                        self.technicalUpdate(stock: stock, action: .realtime)
+                                                    } catch {
+                                                        simLog.addLog("\(stock.sId) Yahoo 保存失敗，保留重算責任：\(error)")
+                                                    }
+                                                } else {
+                                                    didSucceed = true
+                                                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 未更新 \(String(format:"%.2f",close))")
+                                                }
+                                            }
+                                } else {
+                                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo 行情含無效數值：\(rawValues)")
+                                }
+                            }
+                        }   //if let dt
+                    } else {  //取quoteTime: if let yDateRange
+                        simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：解析無交易資料。")
+                    }
+                }  else {//if let downloadedData
+                    simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：下載無資料。")
+                }
+            } else {
+                simLog.addLog("(\(self.stockProgress)/\(self.stockCount))\(stock.sId)\(stock.sName) yahoo：下載有誤 \(String(describing: error))")
+            }   //if error == nil
+            if didSucceed {
+                simLog.markYahooRecovered(stockID: stock.sId)
+            }
+            if forceSimulationRefresh && !didUpdate {
+                self.refreshSameDayMarketSimulation(for: stock, asOf: twDateTime.now())
+            }
+            self.runP10([stock])
+            if participatesInLegacyGroup {
+                self.progressNotify(self.stockAction == "查詢盤中價" ? 1 : 0)
+                self.allGroup.leave()
+            }
+            completion?(YahooQuoteResult(succeeded: didSucceed, updated: didUpdate))
+            }
+        })  //let task =
+        task.resume()
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+    @MainActor
+    func twseRequestAsync(
+        stock: Stock,
+        dateStart: Date,
+        recalculate: Bool = true,
+        clock: @escaping () -> Date = twDateTime.now
+    ) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let cancellation = PriceRequestCancellation()
+        let errorCountBeforeRequest = errorTWSE
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let group = DispatchGroup()
+                group.enter()
+
+                self.twseRequest(
+                    stock: stock,
+                    dateStart: dateStart,
+                    stockGroup: group,
+                    recalculate: recalculate,
+                    clock: clock,
+                    permitsSave: { !cancellation.isCancelled },
+                    startRequest: { cancellation.start($0) }
+                )
+
+                group.notify(queue: .main) {
+                    continuation.resume()
+                }
+            }
+        } onCancel: { cancellation.cancel() }
+        return !Task.isCancelled && errorTWSE == errorCountBeforeRequest
+    }
+
+    @MainActor func twseRequest(
+        stock: Stock,
+        dateStart: Date,
+        stockGroup: DispatchGroup,
+        recalculate: Bool = true,
+        clock: @escaping () -> Date = twDateTime.now,
+        permitsSave: @escaping @Sendable () -> Bool = { true },
+        startRequest: (URLSessionDataTask) -> Void = { $0.resume() }
+    ) {
+        // A response cannot certify days which were still in the future when
+        // requested, even if the callback is applied after midnight/month-end.
+        let requestedAt = clock()
+        let sId = stock.sId
+        let sName = stock.sName
+        let dateStartText = twDateTime.stringFromDate(dateStart)
+        let ymdStart = twDateTime.stringFromDate(dateStart, format: "yyyyMMdd")
+
+        guard let url = URL(string: "https://www.twse.com.tw/exchangeReport/STOCK_DAY?&date=\(ymdStart)&stockNo=\(sId)") else {
+            simLog.addLog("\(sId)\(sName) TWSE \(dateStartText) invalid url")
+            errorTWSE += 1
+            stockGroup.leave()
+            return
+        }
+
+        let request = URLRequest(url: url, timeoutInterval: 30)
+
+        let task = priceSession.dataTask(with: request) { [weak self] data, response, error in
+            guard let self else {
+                Task { @MainActor in stockGroup.leave() }
+                return
+            }
+
+            do {
+                if let error {
+                    throw Technical.requestError.error(msg: "\(error)")
+                }
+
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    throw Technical.requestError.error(msg: "invalid HTTP response")
+                }
+                guard let jsonData = data else {
+                    throw Technical.requestError.error(msg: "no data")
+                }
+
+                if recalculate, let jsonString = String(data: jsonData, encoding: .utf8) {
+                    simLog.addLog("TWSE RAW \(sId): \(jsonString.prefix(200))")
+                }
+
+                guard let jroot = try JSONSerialization.jsonObject(
+                    with: jsonData,
+                    options: .allowFragments
+                ) as? [String: Any] else {
+                    throw Technical.requestError.error(msg: "invalid jroot")
+                }
+
+                guard let stat = jroot["stat"] as? String else {
+                    throw Technical.requestError.error(msg: "no stat")
+                }
+
+                guard stat == "OK" else {
+                    throw Technical.requestError.error(msg: "stat is not OK: \(stat)")
+                }
+
+                guard let jdata = jroot["data"] as? [[String]] else {
+                    throw Technical.requestError.error(msg: "缺少月行情資料，保留未確認狀態")
+                }
+
+                let parsed = try TWSEMonthlyResponse(rows: jdata, month: dateStart)
+                let records = parsed.prices
+
+                if recalculate {
+                    for r in records.prefix(3) {
+                        simLog.addLog("PARSE \(sId): close=\(r.close) open=\(r.open)")
+                    }
+                }
+
+                // ✅ 關鍵：回 MainActor 寫 SwiftData
+                Task { @MainActor in
+                    guard permitsSave() else { stockGroup.leave(); return }
+                    // Use request time, not callback time, for full-month
+                    // evidence. A new-month request can certify the prior month.
+                    let month = twDateTime.monthRange(containing: dateStart)
+                    let confirmedThrough = month.upperBound <= requestedAt
+                        ? twDateTime.endOfDay(twDateTime.addDays(-1, to: month.upperBound))
+                        : twDateTime.endOfDay(parsed.lastDate)
+                    var count = 0
+                    var rowFailed = false
+                    let previousCoverage = stock.twseHistoryCoverage
+                    let previousFirstDate = try? Trade.first(in: self.context, for: stock)?.dateTime
+                    let previousLastDate = try? Trade.last(in: self.context, for: stock)?.dateTime
+                    var changes = TradeChangeSet(
+                        previousFirstDate: previousFirstDate ?? nil,
+                        previousLastDate: previousLastDate ?? nil
+                    )
+
+                    for record in records {
+                        do {
+                            let existing = try Trade.fetch(in: self.context, for: stock, on: record.date)
+                            let trade = existing ?? Trade(
+                                stock: stock,
+                                dateTime: twDateTime.time1330(record.date)
+                            )
+                            if existing == nil {
+                                self.context.insert(trade)
+                            }
+                            if recalculate {
+                                simLog.addLog("BEFORE \(sId): old=\(trade.priceClose) new=\(record.close)")
+                            }
+
+                            let epsilon = 0.0001
+
+                            if trade.dataSource == "TWSE",
+                               abs(trade.priceClose - record.close) < epsilon,
+                               abs(trade.priceOpen - record.open) < epsilon,
+                               abs(trade.priceHigh - record.high) < epsilon,
+                               abs(trade.priceLow - record.low) < epsilon,
+                               abs(trade.volumeClose - record.volume) < epsilon {
+                                continue
+                            }
+
+                            if existing == nil {
+                                changes.insertedDates.insert(record.date)
+                            } else {
+                                changes.modifiedDates.insert(record.date)
+                            }
+
+                            trade.dateTime = twDateTime.time1330(record.date)
+                            trade.priceOpen = record.open
+                            trade.priceHigh = record.high
+                            trade.priceLow = record.low
+                            trade.priceClose = record.close
+                            trade.volumeClose = record.volume
+                            trade.dataSource = "TWSE"
+
+                            if recalculate {
+                                simLog.addLog("AFTER \(sId): now=\(trade.priceClose)")
+                            }
+
+                            if stock.dateFirst > record.date {
+                                stock.dateFirst = record.date
+                            }
+
+                            count += 1
+                        } catch {
+                            rowFailed = true
+                            simLog.addLog("\(sId)\(sName) TWSE trade save error: \(error)")
+                        }
+                    }
+
+                    simLog.addLog("COUNT \(sId): \(count)")
+                    if rowFailed { self.errorTWSE += 1 }
+                    if count > 0 || !rowFailed {
+                        if count > 0 { self.officialPriceRevision += 1 }
+                        do {
+                            if !rowFailed { try stock.confirmHistoryMonth(dateStart, through: confirmedThrough, noPriceDays: parsed.noPriceDays) }
+                        } catch { self.errorTWSE += 1 }
+                        if recalculate {
+                            var sourceSaved = false
+                            do {
+                                let plan = try self.recalculationPlan(stock: stock, changes: changes)
+                                // Save raw prices together with recovery markers first. If the
+                                // app exits during recalculation, the next run resumes safely.
+                                try self.persistDirtyState(for: stock, plan: plan)
+                                sourceSaved = true
+                                simLog.addLog("RAW SAVE OK \(sId)")
+                                let trace = try self.recalculate(stock: stock, plan: plan)
+                                simLog.addLog("RECALC OK \(sId): 技術\(trace.technicalDates.count)筆/模擬\(trace.simulationDates.count)筆")
+                            } catch {
+                                if !sourceSaved { stock.twseHistoryCoverage = previousCoverage }
+                                simLog.addLog("SAVE/RECALC ERROR \(sId): \(error)")
+                                self.errorTWSE += 1
+                            }
+                        } else {
+                            do {
+                                let plan = try self.recalculationPlan(stock: stock, changes: changes)
+                                try self.persistDirtyState(for: stock, plan: plan)
+                                simLog.addLog("RAW SAVE OK \(sId): 已標記延後統一重算")
+                            } catch {
+                                stock.twseHistoryCoverage = previousCoverage
+                                simLog.addLog("RAW SAVE ERROR \(sId): \(error)")
+                                self.errorTWSE += 1
+                            }
+                        }
+                        if let lastRecord = records.last,
+                           let readback = try? Trade.fetch(in: self.context, for: stock, on: lastRecord.date) {
+                            simLog.addLog("READBACK UPDATED \(sId): date=\(twDateTime.stringFromDate(readback.dateTime)) close=\(readback.priceClose)")
+                        }
+                    }
+
+                    simLog.addLog("\(sId)\(sName) TWSE \(dateStartText) \(count)筆")
+                    stockGroup.leave()
+                }
+
+            } catch Technical.requestError.warning(let msg) {
+                Task { @MainActor in
+                    simLog.addLog("\(sId)\(sName) TWSE \(dateStartText) \(msg)")
+                    stockGroup.leave()
+                }
+
+            } catch Technical.requestError.error(let msg) {
+                Task { @MainActor in
+                    simLog.addLog("\(sId)\(sName) TWSE \(dateStartText) 下載或解析失敗：\(msg)")
+                    self.errorTWSE += 1
+                    stockGroup.leave()
+                }
+
+            } catch {
+                Task { @MainActor in
+                    simLog.addLog("\(sId)\(sName) TWSE \(dateStartText) \(error)")
+                    self.errorTWSE += 1
+                    stockGroup.leave()
+                }
+            }
+        }
+
+        startRequest(task)
+    }
+
+    enum requestError: Error {
+        case error(msg:String)
+        case warning(msg:String)
+    }
+
+    /*
+    @MainActor func twseRequest(stock:Stock, dateStart:Date, stockGroup:DispatchGroup) {
+        let ymdStart = twDateTime.stringFromDate(dateStart, format: "yyyyMMdd")
+        guard let url = URL(string: "https://www.twse.com.tw/exchangeReport/STOCK_DAY?&date=\(ymdStart)&stockNo=\(stock.sId)") else {return}
+        let request = URLRequest(url: url,timeoutInterval: 30)
+        let task = URLSession.shared.dataTask(with: request, completionHandler: {(data, response, error) in
+            do {
+                guard let jsonData = data else { throw technical.requestError.error(msg:"no data") }
+                guard let jroot = try JSONSerialization.jsonObject(with: jsonData, options: .allowFragments) as? [String:Any] else {throw technical.requestError.error(msg: "invalid jroot") }
+                guard let stat = jroot["stat"] as? String else {throw technical.requestError.error(msg:"no rtmessage") }
+                if stat != "OK" {
+                    throw technical.requestError.error(msg:"stat is not OK")
+                }
+                guard let jdata = jroot["data"] as? [[String]] else {throw technical.requestError.warning(msg:"沒有交易資料？")}
+
+                /*
+                 "date": "20201210"
+                 "title": "109年12月 2330 台積電           各日成交資訊"
+                 "data": [[109/12/01, 38,341,265, 18,719,729,411, 489.50, 490.00, 483.50, 490.00, +9.50, 24,827], [109/12/02, 60,208,035, 29,970,556,095, 499.50, 500.00, 493.50, 499.00, +9.00, 35,624],
+                 ..... [109/12/10, 43,991,133, 22,516,917,355, 511.00, 515.00, 510.00, 512.00, -8.00, 49,079]]
+                 "stat": "OK"
+                 "notes": ["符號說明:+/-/X表示漲/跌/不比價", "當日統計資訊含一般、零股、盤後定價、鉅額交易，不含拍賣、標購。", "ETF證券代號第六碼為K、M、S、C者，表示該ETF以外幣交易。"]
+                 "fields": [日期,成交股數,成交金額,開盤價,最高價,最低價,收盤價,漲跌價差,成交筆數]
+                 */
+
+                var count:Int = 0
+                for element in jdata {
+                    let dt0 = element[0]
+                    let ymd0 = dt0.components(separatedBy: "/")
+                    if let y0 =  Int(ymd0[0]) {
+                        let sy0 = String(y0 + 1911)
+                        let sdate0 = String(sy0) + "/" + ymd0 [1] + "/" + ymd0[2]
+                        if let dt = twDateTime.dateFromString(sdate0) {
+                            if let close = Double(element[6].replacingOccurrences(of: ",", with: "")), close > 0 {
+                                if let trade = try? Trade.ensureTrade(in: self.context, for: stock, on: dt) {
+                                    if trade.dataSource == "TWSE" {
+                                        continue
+                                    }
+                                    trade.dateTime = twDateTime.time1330(dt)
+                                    trade.priceClose = close
+
+                                    trade.priceOpen = Double(element[3].replacingOccurrences(of: ",", with: "")) ?? 0
+                                    trade.priceHigh = Double(element[4].replacingOccurrences(of: ",", with: "")) ?? 0
+                                    trade.priceLow  = Double(element[5].replacingOccurrences(of: ",", with: "")) ?? 0
+                                    trade.volumeClose = (Double(element[1].replacingOccurrences(of: ",", with: "")) ?? 0) / 1000
+                                    trade.dataSource   = "TWSE"
+                                    count += 1
+                                    try? self.context.save()
+                                    if stock.dateFirst > dt {
+                                        DispatchQueue.main.async {
+                                            stock.dateFirst = dt
+//                                            stock.save()
+                                        }
+                                    }
+                                }
+                            }   //if let close
+                        }   //if let dt
+                    }   //if let dt0
+                }   //for
+                simLog.addLog("\(stock.sId)\(stock.sName) TWSE \(twDateTime.stringFromDate(dateStart)) \(count)筆")
+                if count > 0 {
+                    self.technicalUpdate(stock: stock, action: .newTrades)
+                }
+            } catch technical.requestError.warning(let msg) {
+                simLog.addLog("\(stock.sId)\(stock.sName) TWSE \(twDateTime.stringFromDate(dateStart)) \(msg)")
+            } catch technical.requestError.error(let msg) {
+                simLog.addLog("\(stock.sId)\(stock.sName) TWSE \(twDateTime.stringFromDate(dateStart)) \(msg)")
+                self.errorTWSE += 1
+            } catch {
+                simLog.addLog("\(stock.sId)\(stock.sName) TWSE \(twDateTime.stringFromDate(dateStart)) \(error)")
+                self.errorTWSE += 1
+            }
+            stockGroup.leave()
+        })
+        task.resume()
+    }
+    */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 }

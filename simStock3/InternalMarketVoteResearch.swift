@@ -4,7 +4,7 @@ import Foundation
 /// Research-only market vote socket. It is inert unless an explicit Q0 launch flag is present.
 @MainActor
 enum InternalMarketVoteResearch {
-    static let ruleID = "MKT-Q0-PULSE"
+    nonisolated static let ruleID = "MKT-Q0-PULSE"
     static let phenomenonID = "level:market_high_from_prev_close_pct:q10:le"
     static let sourceField = "market_high_from_prev_close_pct"
     static let threshold = -0.30616316995948056

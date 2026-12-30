@@ -3,9 +3,9 @@ import SwiftData
 import Observation
 
 extension Stock {
-    static var calculationWindowBuildCount = 0
-    static var calculationWindowInputScanCount = 0
-    static var calculationWindowObservedRowCount = 0
+    @MainActor static var calculationWindowBuildCount = 0
+    @MainActor static var calculationWindowInputScanCount = 0
+    @MainActor static var calculationWindowObservedRowCount = 0
     /// A nonpersistent snapshot of the inputs that determine the visible period.
     /// Raw row insertion, date/quote writes and deletion invalidate it. The
     /// replay installs it once from its already loaded, ordered raw inputs.
@@ -35,7 +35,9 @@ extension Stock {
 
     @discardableResult
     func installCalculationWindow(from trades: [Trade]) -> CalculationWindow {
-        Self.calculationWindowInputScanCount += 1
+        if modelContext?.author != "simStock3.worker-replay" {
+            MainActor.assumeIsolated { Self.calculationWindowInputScanCount += 1 }
+        }
         let candidate = CalculationWindow(configuredStart: dateStart,
             prices: trades.filter { !$0.isDeleted }.map { (date: $0.dateTime, close: $0.priceClose) })
         // Keep only the extrema as deletion guards. Replay supplies its already
@@ -45,7 +47,9 @@ extension Stock {
             && $0.priceClose.isFinite && $0.priceClose > 0 }
         cachedWindowEndpoints = [valid.min { $0.dateTime < $1.dateTime },
                                  valid.max { $0.dateTime < $1.dateTime }].compactMap { $0 }
-        if cachedCalculationWindow != candidate { Self.calculationWindowBuildCount += 1 }
+        if cachedCalculationWindow != candidate, modelContext?.author != "simStock3.worker-replay" {
+            MainActor.assumeIsolated { Self.calculationWindowBuildCount += 1 }
+        }
         cachedWindowDeletionCount = modelContext?.deletedModelsArray.count ?? 0
         cachedCalculationWindow = candidate
         return candidate
@@ -81,6 +85,27 @@ extension Trade {
         return trades
     }
 
+    /// Only rows on or after the first written market day can depend on
+    /// that day's values (directly, as previous stock row, or by borrowing).
+    /// This tail intentionally does not replace the stock's full window.
+    static func marketDependencyTail(in context: ModelContext, for stock: Stock,
+                                     from date: Date) throws -> [Trade] {
+        let id = stock.persistentModelID
+        let lower = max(twDateTime.startOfDay(date), twDateTime.startOfDay(stock.dateRequestStart))
+        let maximum = Double.greatestFiniteMagnitude
+        let descriptor = FetchDescriptor<Trade>(predicate: #Predicate {
+            $0.stock.persistentModelID == id && $0.dateTime >= lower
+                && $0.priceClose > 0 && $0.priceClose <= maximum
+        }, sortBy: [SortDescriptor(\.dateTime, order: .forward)])
+        return try context.fetch(descriptor)
+    }
+
+    /// When only source readiness is requested, use the latest valid official
+    /// endpoint without materializing the entire visible history.
+    static func latestUsableOfficial(in context: ModelContext, for stock: Stock) throws -> Trade? {
+        try windowEndpoint(in: context, for: stock, ascending: false, officialOnly: true)
+    }
+
     /// P10 consumes only the latest window. Never install this tail as the
     /// stock's complete calculation window (its first date controls eligibility).
     /// The caller falls back to the complete read if there are unsaved edits.
@@ -109,10 +134,13 @@ extension Trade {
     /// The first/last usable price in the current calculation range. Invalid
     /// prices are rejected by the predicate before applying the one-row limit.
     static func windowEndpoint(in context: ModelContext, for stock: Stock,
-                               ascending: Bool, officialOnly: Bool = false) throws -> Trade? {
+                               ascending: Bool, officialOnly: Bool = false,
+                               before cutoff: Date? = nil) throws -> Trade? {
         let stockID = stock.persistentModelID
         let lower = twDateTime.startOfDay(stock.dateRequestStart)
         let maximum = Double.greatestFiniteMagnitude
+        let hasUpper = cutoff != nil
+        let upper = cutoff ?? .distantFuture
         // SwiftData's pending-change merge can apply a fetchLimit before a
         // deleted/invalidated endpoint is removed. Merge only the pending rows
         // ourselves, excluding their persisted versions from the limited SQL.
@@ -127,6 +155,7 @@ extension Trade {
             $0.stock.persistentModelID == stockID && $0.dateTime >= lower
                 && $0.priceClose > 0 && $0.priceClose <= maximum
                 && (!officialOnly || $0.dataSource == "TWSE")
+                && (!hasUpper || $0.dateTime < upper)
         }
         let predicate = excluded.isEmpty ? base : #Predicate<Trade> {
             base.evaluate($0) && !excluded.contains($0.persistentModelID)
@@ -141,6 +170,7 @@ extension Trade {
             !$0.isDeleted && $0.stock === stock && $0.dateTime >= lower
                 && $0.priceClose.isFinite && $0.priceClose > 0
                 && (!officialOnly || $0.dataSource == "TWSE")
+                && (!hasUpper || $0.dateTime < upper)
         }
         let candidates = pending + [persisted].compactMap { $0 }
         return ascending ? candidates.min { $0.dateTime < $1.dateTime }

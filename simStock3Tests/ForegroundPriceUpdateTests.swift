@@ -1634,6 +1634,8 @@ final class ForegroundPriceUpdateTests: XCTestCase {
         let tailReads = ledger.scenarioTailReads
         let tailHits = ledger.scenarioTailHits
         let p10Count = sim.tech.p10ExecutionCount
+        let workerCount = sim.tech.backgroundIntradayReplayCount
+        let checkpointCount = sim.tech.ordinaryQuoteCheckpointCount
         let oldMarketTime = try XCTUnwrap(try Trade.last(in: context, for: unchanged)?.simMarketQuoteTime)
         let next = now.addingTimeInterval(130)
         UpdateURLProtocol.configure([
@@ -1654,6 +1656,9 @@ final class ForegroundPriceUpdateTests: XCTestCase {
                 try? await Task.sleep(for: .milliseconds(16))
                 let now = ProcessInfo.processInfo.systemUptime
                 largestGap = max(largestGap, now - last)
+                if now - last > 0.08 {
+                    print("PROGRESSIVE_GAP ms=\((now-last)*1000) progress=\(ui.priceUpdateMessage) sim=\(ui.simulationStatusMessage)")
+                }
                 last = now
                 samples += 1
             }
@@ -1662,8 +1667,11 @@ final class ForegroundPriceUpdateTests: XCTestCase {
         ui.startDailyPriceUpdate(stocks: stocks)
         defer { heartbeat.cancel() }
         try await waitUntil { ui.hasRetainedPresentation(for: slow) && ui.hasRetainedPresentation(for: fast) }
+        let fixtureReadStart = ProcessInfo.processInfo.systemUptime
         ui.storeOrderedTrades(try Trade.fetchCalculationWindow(in: context, for: slow), for: slow)
         ui.storeOrderedTrades(try Trade.fetchCalculationWindow(in: context, for: fast), for: fast)
+        print("PROGRESSIVE_FIXTURE_READS ms=\((ProcessInfo.processInfo.systemUptime-fixtureReadStart)*1000)")
+
         let slowRevision = ui.orderedTradeCacheRevision(for: slow.sId)
         let fastRevision = ui.orderedTradeCacheRevision(for: fast.sId)
         try await waitUntil { !ui.hasRetainedPresentation(for: fast) && UpdateURLProtocol.requestedPaths.contains("/quote/FAST") }
@@ -1686,7 +1694,9 @@ final class ForegroundPriceUpdateTests: XCTestCase {
         navigation.selectStock(fast.sId)
         XCTAssertEqual(navigation.selectedStockID, fast.sId)
         XCTAssertEqual(navigation.singleColumnPath, [fast.sId])
+        let fixtureRead2 = ProcessInfo.processInfo.systemUptime
         ui.storeOrderedTrades(try Trade.fetchCalculationWindow(in: context, for: fast), for: fast)
+        print("PROGRESSIVE_FIXTURE_READ2 ms=\((ProcessInfo.processInfo.systemUptime-fixtureRead2)*1000)")
         let completedFastRevision = ui.orderedTradeCacheRevision(for: fast.sId)
         navigation.selectStock(slow.sId)
         XCTAssertEqual(navigation.selectedStockID, slow.sId)
@@ -1708,6 +1718,9 @@ final class ForegroundPriceUpdateTests: XCTestCase {
         XCTAssertNil(unchanged.simulationDirtyFrom)
         XCTAssertEqual(sim.tech.yahooBatchSchedule.completedAt, next)
         XCTAssertEqual(sim.tech.p10ExecutionCount - p10Count, 3)
+        print("PROGRESSIVE_BACKGROUND_REPLAYS \(sim.tech.backgroundIntradayReplayCount - workerCount)")
+        print("PROGRESSIVE_NARROW_CHECKPOINTS \(sim.tech.ordinaryQuoteCheckpointCount - checkpointCount)")
+        if denseHistory { XCTAssertEqual(sim.tech.backgroundIntradayReplayCount - workerCount, 3) }
         XCTAssertEqual(ledger.scenarioTailReads, tailReads, "The progressive round must not reread the saved historical tail")
         XCTAssertEqual(ledger.scenarioTailHits - tailHits, 3, "Every stock reuses its same-day tail")
 

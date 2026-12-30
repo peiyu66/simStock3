@@ -8,7 +8,7 @@ import Foundation
 /// they return no state and do not advance or break the valid-price sequence.
 /// A duplicate or decreasing date starts a new sequence at that point instead
 /// of allowing later prices or an ambiguous same-date observation to be reused.
-struct BoundedPricePathContext: Equatable, Sendable {
+nonisolated struct BoundedPricePathContext: Equatable, Sendable {
     static let maximumObservationCount = 250
 
     // Keep the bounded raw buffer Sendable without changing the existing

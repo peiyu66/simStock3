@@ -3,7 +3,7 @@ import Foundation
 /// Market technical values rebuilt from at most 250 valid raw OHLC points per
 /// target. The raw buffer is the only continuation state: no stored market T,
 /// prior K/D, EMA, or price-path anchor enters a target's calculation.
-struct BoundedMarketTechnicalContext: Equatable, Sendable {
+nonisolated struct BoundedMarketTechnicalContext: Equatable, Sendable {
     static let maximumObservationCount = 250
 
     struct Point: Equatable, Sendable {

@@ -1,7 +1,7 @@
 import Foundation
 
 /// S58 / H-E01: adopted HC-Q10-12-F1. Only delays a feasible flat H entry.
-enum HEntryDelayRule {
+nonisolated enum HEntryDelayRule {
     static func matches(marketJZ250: Double?, marketPhaseRaw: Int?, marketObservationCount: Int,
                         gradeRaw: Int?, ma60Diff: Double, stockMature: Bool) -> Bool {
         guard marketObservationCount >= 250, marketPhaseRaw == 7,

@@ -108,9 +108,11 @@ extension Stock {
            // Only source-maintenance work establishes this evidence. Missing
            // evidence conservatively keeps the earlier months pending; merely
            // displaying a badge must not fault retained price relationships.
-           MainActor.assumeIsolated({
-               UpdateWorkLedger.shared(in: context).listingProof(for: self)?.hasEarlierOfficialPrice == false
-           }) {
+           (context.author == "simStock3.worker-replay"
+              ? workerExcludesPreListingMonths
+              : MainActor.assumeIsolated {
+                  UpdateWorkLedger.shared(in: context).listingProof(for: self)?.hasEarlierOfficialPrice == false
+              }) {
             month = max(month, twDateTime.startOfMonth(listing))
         }
         let coverage = confirmedHistory

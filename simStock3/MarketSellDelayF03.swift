@@ -3,7 +3,7 @@ import Foundation
 /// S-E02's inclusive windows. Only the two decision values are persisted.
 /// 249 completed raw observations suffice to reconstruct the 124 prior low
 /// distances (each needs 125 lows) and eight MA20 deviations for a fresh trial.
-struct MarketSellDelayF03RollingContext {
+nonisolated struct MarketSellDelayF03RollingContext {
     struct Point { let low: Double; let close: Double }
     struct Value: Equatable { let lowDiffZ125: Double; let ma20DiffMax9: Double }
     private var count = 0

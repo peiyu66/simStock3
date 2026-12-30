@@ -90,7 +90,7 @@ private let internalBacktestUseScoreGradeFine18 = false
 #endif
 
 @Model
-final class Stock {
+nonisolated final class Stock {
     @Attribute(.unique) var sId: String
     var sName: String
     var group: String
@@ -123,6 +123,8 @@ final class Stock {
     /// validation even when the affected final row still uses a live quote.
     var manualIntentValidationFrom: Date? = nil
     var yahooCheckedAt: Date? = nil
+    // Worker receives the same verified listing evidence as the main context.
+    @Transient var workerExcludesPreListingMonths = false
     @Transient var retainedPresentation: RetainedStockPresentation? = nil
     @Transient var cachedCalculationWindow: CalculationWindow? = nil
     @Transient var cachedWindowEndpoints: [Trade] = []
@@ -179,7 +181,8 @@ extension Stock {
     @discardableResult
     static func repairUserActionSummaries(
         for stocks: [Stock],
-        in context: ModelContext
+        in context: ModelContext,
+        saveChanges: Bool = true
     ) throws -> Int {
         let summaries = try stocks.map { stock in
             let owner = stock.persistentModelID
@@ -208,7 +211,7 @@ extension Stock {
                 repairedCount += 1
             }
         }
-        if repairedCount > 0 {
+        if repairedCount > 0 && saveChanges {
             try context.save()
         }
         return repairedCount
@@ -487,7 +490,7 @@ extension Stock {
 
 /// 這是 Swift Data 用 Trade model。
 @Model
-final class Trade {
+nonisolated final class Trade {
     // Single-stock date ranges and ordered endpoints share this index.
     // SwiftData owns creation and migration; no duplicate stock identifier.
     #Index<Trade>([\.stock, \.dateTime])
@@ -1485,6 +1488,23 @@ extension Trade {
         self.simFitTrendPhaseRaw = 0
         self.simFitTrendPhaseExtreme = nil
         self.simAnnualWarningData = nil
+    }
+
+    /// Exact no-op check for the pre-simulation normalization performed by
+    /// the worker. A row with any actual old value or manual intent still
+    /// follows the existing reset path, including the summary adjustment.
+    var hasNormalizedPreSimulationValues: Bool {
+        rollAmtCost == 0 && rollAmtProfit == 0 && rollAmtRoi == 0
+            && rollDays == 0 && rollRounds == 0
+            && simAmtCost == 0 && simAmtProfit == 0 && simAmtRoi == 0
+            && simDays == 0 && simQtyBuy == 0 && simQtyInventory == 0 && simQtySell == 0
+            && simUnitCost == 0 && simUnitRoi == 0 && simRule == "_"
+            && simRuleBuy.isEmpty && simRuleInvest.isEmpty && simInvestAdded == 0
+            && simFitFast == nil && simFitSlow == nil && simFitTrend == nil
+            && simFitObservationCount == 0 && simFitTrendPhaseRaw == 0
+            && simFitTrendPhaseExtreme == nil && simAnnualWarningData == nil
+            && simInvestByUser == 0 && simInvestTimes == 0 && simAmtBalance == 0
+            && simReversed.isEmpty && !simMoneyLackedCumulative && simInvestExceedCumulative == 0
     }
 
     func setDefaultValues() {

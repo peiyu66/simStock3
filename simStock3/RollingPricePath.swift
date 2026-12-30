@@ -2,7 +2,7 @@ import Foundation
 
 /// Stable values persisted in `Trade.tPricePathPhaseRaw`. New cases must only
 /// be appended so an existing store never changes the meaning of a raw value.
-enum PricePathPhase: Int, CaseIterable, Sendable {
+nonisolated enum PricePathPhase: Int, CaseIterable, Sendable {
     case unavailable = 0
     case sideways = 1
     case seekingPeakEarly = 2
@@ -16,7 +16,7 @@ enum PricePathPhase: Int, CaseIterable, Sendable {
 }
 
 /// S-P09 is a vote, not an unconditional sell instruction.
-enum PricePathBottomSellRule {
+nonisolated enum PricePathBottomSellRule {
     static func contribution(stockPhase: PricePathPhase) -> Double {
         stockPhase == .seekingBottomEarly ? 1 : 0
     }
@@ -67,7 +67,7 @@ extension PricePathPhase {
     }
 }
 
-struct PricePathStoredState: Equatable, Sendable {
+nonisolated struct PricePathStoredState: Equatable, Sendable {
     var phase: PricePathPhase
     var barrier: Double
     var anchorClose: Double
@@ -129,7 +129,7 @@ extension Trade {
 /// Causal price-path state used by tUpdate. It holds at most 60 returns plus
 /// the current segment summary, so sequential replay never searches history
 /// once the context has been seeded.
-struct PricePathRollingContext: Equatable, Sendable {
+nonisolated struct PricePathRollingContext: Equatable, Sendable {
     private var recentLogReturns: [Double] = []
     private var previousDate: Date?
     private var previousClose: Double?
@@ -410,7 +410,7 @@ struct PricePathRollingContext: Equatable, Sendable {
     }
 }
 
-enum RollingPricePathPhase: Equatable, Hashable {
+nonisolated enum RollingPricePathPhase: Equatable, Hashable {
     case sideways
     case continuationUp
     case topThenPullback
@@ -439,12 +439,12 @@ enum RollingPricePathPhase: Equatable, Hashable {
 
 }
 
-struct RollingPricePathPoint: Equatable {
+nonisolated struct RollingPricePathPoint: Equatable {
     let date: Date
     let close: Double
 }
 
-struct RollingPricePathObservation: Equatable {
+nonisolated struct RollingPricePathObservation: Equatable {
     let phase: RollingPricePathPhase
     let barrier: Double
     let anchorDate: Date
@@ -454,7 +454,7 @@ struct RollingPricePathObservation: Equatable {
 /// volatility barrier is frozen when a trend segment starts. A pullback can
 /// therefore only follow an established rising/peak-seeking segment, and a
 /// rebound can only follow an established falling/bottom-seeking segment.
-enum RollingPricePathClassifier {
+nonisolated enum RollingPricePathClassifier {
     static let horizon = 20
     static let volatilityLookback = 60
     static let minimumReturnCount = 40
